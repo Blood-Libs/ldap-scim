@@ -1,0 +1,767 @@
+/// RFC 4515 — Lightweight Directory Access Protocol (LDAP):
+/// String Representation of Search Filters.
+///
+/// Implements the complete RFC 4515 filter AST (`And`, `Or`, `Not`, `Present`, `Eq`,
+/// `Approx`, `Gte`, `Lte`, `Substring`, `Extensible`), strict parser with `max_depth = 64`
+/// recursion guard, canonical formatter (`to_str`), anti-injection escaping (`escape_filter_value`),
+/// and a deterministic evaluator (`eval_ldap_filter`) over `LdapEntry`.
+namespace ldap_scim
+
+/// Complete RFC 4515 LDAP Search Filter AST.
+@derive(Eq, Show)
+pub enum LdapFilter {
+    /// Logical conjunction `(&(f1)(f2)...)` (1 or more sub-filters).
+    And(Vec<LdapFilter>),
+    /// Logical disjunction `(|(f1)(f2)...)` (1 or more sub-filters).
+    Or(Vec<LdapFilter>),
+    /// Logical negation `(!(f))`.
+    Not(Box<LdapFilter>),
+    /// Presence filter `(attr=*)`.
+    Present(str),
+    /// Equality match `(attr=value)`.
+    Eq { pub attr: str, pub value: Vec<u8> },
+    /// Approximate match `(attr~=value)`.
+    Approx { pub attr: str, pub value: Vec<u8> },
+    /// Greater-or-equal ordering match `(attr>=value)`.
+    Gte { pub attr: str, pub value: Vec<u8> },
+    /// Less-or-equal ordering match `(attr<=value)`.
+    Lte { pub attr: str, pub value: Vec<u8> },
+    /// Substring wildcard filter `(attr=[initial]*[any*...][final])`.
+    Substring {
+        pub attr: str,
+        pub initial: Option<Vec<u8>>,
+        pub any: Vec<Vec<u8>>,
+        pub final: Option<Vec<u8>>,
+    },
+    /// Extensible match `([attr][:dn][:matchingRule]:=value)`.
+    Extensible {
+        pub attr: Option<str>,
+        pub matching_rule: Option<str>,
+        pub dn_attrs: bool,
+        pub value: Vec<u8>,
+    },
+}
+
+/// Single named multi-valued LDAP directory attribute (used by `LdapEntry`).
+@derive(Eq, Show)
+pub struct LdapAttribute {
+    pub name: str,
+    pub values: Vec<Vec<u8>>,
+}
+
+/// In-memory LDAP directory entry for deterministic RFC 4515 filter evaluation.
+@derive(Eq, Show)
+pub struct LdapEntry {
+    pub dn: Option<Dn>,
+    pub attrs: Vec<LdapAttribute>,
+}
+
+/// Creates an empty `LdapEntry` with no DN and no attributes.
+pub fn LdapEntry.new() -> LdapEntry {
+    LdapEntry { dn: .None, attrs: Vec.new<LdapAttribute>() }
+}
+
+/// Creates an `LdapEntry` associated with a parsed Distinguished Name `dn`.
+pub fn LdapEntry.with_dn(move dn: Dn) -> LdapEntry {
+    LdapEntry { dn: .Some(move dn), attrs: Vec.new<LdapAttribute>() }
+}
+
+/// Adds a UTF-8 string value to attribute `name` (merged case-insensitively with existing values).
+pub fn LdapEntry.add_str(mut e: LdapEntry, name: str, val: str) {
+    e.add_bytes(name, str_to_vec_u8(val))
+}
+
+/// Adds a raw byte value to attribute `name` (merged case-insensitively with existing values).
+pub fn LdapEntry.add_bytes(mut e: LdapEntry, name: str, move val: Vec<u8>) {
+    for i in 0u64..e.attrs.len() {
+        if str_eq_ascii_ci(e.attrs[i].name, name) {
+            e.attrs[i].values.push(move val)
+            return
+        }
+    }
+    let values: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64)
+    values.push(move val)
+    e.attrs.push(LdapAttribute { name: name.clone(), values })
+}
+
+/// True iff `e` has attribute `name` (case-insensitive ASCII) with at least one value.
+pub fn LdapEntry.has_attr(e: LdapEntry, name: str) -> bool {
+    for i in 0u64..e.attrs.len() {
+        if str_eq_ascii_ci(e.attrs[i].name, name) && e.attrs[i].values.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns clones of all values stored for attribute `name` (case-insensitive ASCII).
+pub fn LdapEntry.get_values(e: LdapEntry, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0u64..e.attrs.len() {
+        if str_eq_ascii_ci(e.attrs[i].name, name) {
+            for j in 0u64..e.attrs[i].values.len() {
+                out.push(e.attrs[i].values[j].clone())
+            }
+        }
+    }
+    out
+}
+
+// --- Anti-Injection Escaping Helpers (RFC 4515 §3) ---
+
+/// Escapes a raw UTF-8 string for safe interpolation into an RFC 4515 LDAP search filter
+/// assertion value, preventing LDAP Filter Injection.
+///
+/// Escapes the 5 RFC 4515 §3 forbidden assertion bytes:
+/// - `\` (`0x5C`) -> `\5c`
+/// - `*` (`0x2A`) -> `\2a`
+/// - `(` (`0x28`) -> `\28`
+/// - `)` (`0x29`) -> `\29`
+/// - NUL (`0x00`) -> `\00`
+pub fn escape_filter_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\\' || b == '*' || b == '(' || b == ')' || b == 0x00u8 {
+            out.push_byte('\\')
+            push_hex_lower_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Escapes arbitrary raw bytes as an RFC 4515 `valueencoding` assertion value.
+/// Valid UTF-8 printable bytes are kept intact (except `\`, `*`, `(`, `)`, `\0`, and ASCII controls);
+/// non-UTF-8 byte sequences escape every non-ASCII or control byte as `\xx`.
+pub fn escape_filter_bytes(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    push_escaped_filter_bytes(mut out, raw)
+    out.to_str() ?? ""
+}
+
+priv fn push_escaped_filter_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
+    let valid_utf8: bool = std.bytes.is_valid_utf8(raw)
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        let must_escape: bool = b == '\\'
+            || b == '*'
+            || b == '('
+            || b == ')'
+            || b < 0x20u8
+            || b == 0x7Fu8
+            || (!valid_utf8 && b >= 0x80u8)
+        if must_escape {
+            out.push_byte('\\')
+            push_hex_lower_byte(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+// --- RFC 4515 Canonical Formatter ---
+
+/// Serializes `f` to its canonical RFC 4515 string representation.
+pub fn LdapFilter.to_str(f: LdapFilter) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_ldap_filter(mut out, f)
+    out.to_str() ?? ""
+}
+
+priv fn push_ldap_filter(mut out: std.bytes.Bytes, f: LdapFilter) {
+    out.push_byte('(')
+    match f {
+        .And(subs) => {
+            out.push_byte('&')
+            for i in 0u64..subs.len() {
+                push_ldap_filter(mut out, subs[i])
+            }
+        },
+        .Or(subs) => {
+            out.push_byte('|')
+            for i in 0u64..subs.len() {
+                push_ldap_filter(mut out, subs[i])
+            }
+        },
+        .Not(inner) => {
+            out.push_byte('!')
+            push_ldap_filter(mut out, inner.view())
+        },
+        .Present(attr) => {
+            out.push_str(attr)
+            out.push_str("=*")
+        },
+        .Eq { attr, value } => {
+            out.push_str(attr)
+            out.push_byte('=')
+            push_escaped_filter_bytes(mut out, value.view_of())
+        },
+        .Approx { attr, value } => {
+            out.push_str(attr)
+            out.push_str("~=")
+            push_escaped_filter_bytes(mut out, value.view_of())
+        },
+        .Gte { attr, value } => {
+            out.push_str(attr)
+            out.push_str(">=")
+            push_escaped_filter_bytes(mut out, value.view_of())
+        },
+        .Lte { attr, value } => {
+            out.push_str(attr)
+            out.push_str("<=")
+            push_escaped_filter_bytes(mut out, value.view_of())
+        },
+        .Substring { attr, initial, any, final } => {
+            out.push_str(attr)
+            out.push_byte('=')
+            match initial {
+                .Some(init) => push_escaped_filter_bytes(mut out, init.view_of()),
+                .None => {},
+            }
+            out.push_byte('*')
+            for i in 0u64..any.len() {
+                push_escaped_filter_bytes(mut out, any[i].view_of())
+                out.push_byte('*')
+            }
+            match final {
+                .Some(fin) => push_escaped_filter_bytes(mut out, fin.view_of()),
+                .None => {},
+            }
+        },
+        .Extensible { attr, matching_rule, dn_attrs, value } => {
+            match attr {
+                .Some(a) => out.push_str(a),
+                .None => {},
+            }
+            if dn_attrs {
+                out.push_str(":dn")
+            }
+            match matching_rule {
+                .Some(mr) => {
+                    out.push_byte(':')
+                    out.push_str(mr)
+                },
+                .None => {},
+            }
+            out.push_str(":=")
+            push_escaped_filter_bytes(mut out, value.view_of())
+        },
+    }
+    out.push_byte(')')
+}
+
+// --- RFC 4515 Strict Parser ---
+
+/// Parses an RFC 4515 LDAP search filter with default recursion depth guard (`max_depth = 64`).
+pub fn parse_ldap_filter(s: str) -> LdapFilter fails { LdapScimError } {
+    parse_ldap_filter_bytes_with_max_depth(s, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an RFC 4515 LDAP search filter from raw bytes with default recursion depth guard (`64`).
+pub fn parse_ldap_filter_bytes(bytes: [u8]) -> LdapFilter fails { LdapScimError } {
+    parse_ldap_filter_bytes_with_max_depth(bytes, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an RFC 4515 LDAP search filter with an explicit maximum nesting depth `max_depth`.
+pub fn parse_ldap_filter_with_max_depth(s: str, max_depth: u64) -> LdapFilter fails { LdapScimError } {
+    parse_ldap_filter_bytes_with_max_depth(s, max_depth)?
+}
+
+/// Parses an RFC 4515 LDAP search filter from bytes with an explicit maximum nesting depth `max_depth`.
+pub fn parse_ldap_filter_bytes_with_max_depth(bytes: [u8], max_depth: u64) -> LdapFilter fails { LdapScimError } {
+    if bytes.len() == 0u64 {
+        fail LdapScimError.Empty
+    }
+    let pos: u64 = 0u64
+    let f: LdapFilter = parse_filter_node(bytes, mut pos, 0u64, max_depth)?
+    if pos != bytes.len() {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+    f
+}
+
+priv fn parse_filter_node(bytes: [u8], mut pos: u64, depth: u64, max_depth: u64) -> LdapFilter fails { LdapScimError } {
+    if depth > max_depth {
+        fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+    }
+    let n: u64 = bytes.len()
+    if pos >= n || bytes[pos] != '(' {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+    pos += 1u64
+    if pos >= n {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+
+    let c: u8 = bytes[pos]
+    if c == '&' || c == '|' {
+        let is_and: bool = c == '&'
+        pos += 1u64
+        if depth + 1u64 > max_depth {
+            fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+        }
+        let subs: Vec<LdapFilter> = Vec.new<LdapFilter>()
+        while pos < n && bytes[pos] == '(' {
+            let sub: LdapFilter = parse_filter_node(bytes, mut pos, depth + 1u64, max_depth)?
+            subs.push(move sub)
+        }
+        if subs.len() == 0u64 || pos >= n || bytes[pos] != ')' {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        pos += 1u64
+        return if is_and { .And(move subs) } else { .Or(move subs) }
+    }
+
+    if c == '!' {
+        pos += 1u64
+        if depth + 1u64 > max_depth {
+            fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+        }
+        let sub: LdapFilter = parse_filter_node(bytes, mut pos, depth + 1u64, max_depth)?
+        if pos >= n || bytes[pos] != ')' {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        pos += 1u64
+        return .Not(Box.new(move sub))
+    }
+
+    let item: LdapFilter = parse_filter_item(bytes, mut pos)?
+    if pos >= n || bytes[pos] != ')' {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+    pos += 1u64
+    item
+}
+
+priv fn parse_filter_item(bytes: [u8], mut pos: u64) -> LdapFilter fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    // Extensible filter without attribute description: `(:[dn:]oid:=value)`
+    if bytes[pos] == ':' {
+        return parse_extensible_tail(bytes, mut pos, .None)?
+    }
+
+    let attr_start: u64 = pos
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == '=' || b == '~' || b == '>' || b == '<' || b == ':' || b == ')' || b == '(' {
+            break
+        }
+        pos += 1u64
+    }
+    let attr_end: u64 = pos
+    if !is_valid_attr_description_slice(bytes, attr_start, attr_end) {
+        fail LdapScimError.InvalidAttributeType { at: attr_start }
+    }
+    if pos >= n {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+    let attr: str = slice_to_str(bytes, attr_start, attr_end)?
+    let op: u8 = bytes[pos]
+
+    if op == ':' {
+        return parse_extensible_tail(bytes, mut pos, .Some(move attr))?
+    }
+
+    if op == '~' || op == '>' || op == '<' {
+        if pos + 1u64 >= n || bytes[pos + 1u64] != '=' {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        pos += 2u64
+        let val: Vec<u8> = parse_assertion_value(bytes, mut pos, false)?
+        if op == '~' {
+            return .Approx { attr, value: move val }
+        } else if op == '>' {
+            return .Gte { attr, value: move val }
+        } else {
+            return .Lte { attr, value: move val }
+        }
+    }
+
+    if op == '=' {
+        pos += 1u64
+        return parse_eq_or_substring(bytes, mut pos, move attr)?
+    }
+
+    fail LdapScimError.InvalidLdapFilter { at: pos }
+}
+
+priv fn parse_extensible_tail(bytes: [u8], mut pos: u64, move attr: Option<str>) -> LdapFilter fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let dn_attrs: bool = false
+    let matching_rule: Option<str> = .None
+
+    // bytes[pos] == ':'
+    // Expect optional `:dn`, optional `:<oid>`, and mandatory `:=`.
+    if pos + 1u64 >= n {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+
+    // Check for `:=` directly (only valid when `attr` is Some)
+    if bytes[pos + 1u64] == '=' {
+        if attr.is_none() {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        pos += 2u64
+        let val: Vec<u8> = parse_assertion_value(bytes, mut pos, false)?
+        return .Extensible { attr, matching_rule: .None, dn_attrs: false, value: move val }
+    }
+
+    // Read first colon-delimited segment after `:`
+    pos += 1u64
+    let seg1_start: u64 = pos
+    while pos < n && bytes[pos] != ':' && bytes[pos] != ')' {
+        pos += 1u64
+    }
+    if pos >= n || bytes[pos] != ':' {
+        fail LdapScimError.InvalidLdapFilter { at: pos }
+    }
+    let seg1_end: u64 = pos
+
+    // Check if seg1 is case-insensitive "dn"
+    if seg1_end - seg1_start == 2u64
+        && ascii_lower_byte(bytes[seg1_start]) == 'd'
+        && ascii_lower_byte(bytes[seg1_start + 1u64]) == 'n'
+    {
+        dn_attrs = true
+        if pos + 1u64 >= n {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        if bytes[pos + 1u64] == '=' {
+            // `attr:dn:=val` (valid only when `attr` is Some)
+            if attr.is_none() {
+                fail LdapScimError.InvalidLdapFilter { at: pos }
+            }
+            pos += 2u64
+            let val: Vec<u8> = parse_assertion_value(bytes, mut pos, false)?
+            return .Extensible { attr, matching_rule: .None, dn_attrs: true, value: move val }
+        }
+        // Otherwise must have `:<oid>:=val`
+        pos += 1u64
+        let mr_start: u64 = pos
+        while pos < n && bytes[pos] != ':' && bytes[pos] != ')' {
+            pos += 1u64
+        }
+        if pos >= n || bytes[pos] != ':' || pos + 1u64 >= n || bytes[pos + 1u64] != '=' {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        if !is_valid_oid_slice(bytes, mr_start, pos) {
+            fail LdapScimError.InvalidAttributeType { at: mr_start }
+        }
+        matching_rule = .Some(slice_to_str(bytes, mr_start, pos)?)
+        pos += 2u64
+    } else {
+        // seg1 must be `<oid>` followed immediately by `:=`
+        if !is_valid_oid_slice(bytes, seg1_start, seg1_end) {
+            fail LdapScimError.InvalidAttributeType { at: seg1_start }
+        }
+        if pos + 1u64 >= n || bytes[pos + 1u64] != '=' {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        matching_rule = .Some(slice_to_str(bytes, seg1_start, seg1_end)?)
+        pos += 2u64
+    }
+
+    let val: Vec<u8> = parse_assertion_value(bytes, mut pos, false)?
+    .Extensible { attr, matching_rule, dn_attrs, value: move val }
+}
+
+priv fn parse_eq_or_substring(bytes: [u8], mut pos: u64, move attr: str) -> LdapFilter fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let segs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    while true {
+        let seg: Vec<u8> = parse_assertion_value(bytes, mut pos, true)?
+        segs.push(move seg)
+        if pos < n && bytes[pos] == '*' {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+
+    // No unescaped `*` -> simple equality match
+    if segs.len() == 1u64 {
+        let val: Vec<u8> = segs.pop() ?? Vec.new<u8>()
+        return .Eq { attr, value: move val }
+    }
+
+    // Exactly one `*` with empty left and right -> presence filter `(attr=*)`
+    if segs.len() == 2u64 && segs[0u64].len() == 0u64 && segs[1u64].len() == 0u64 {
+        return .Present(attr)
+    }
+
+    // Substring filter: segs[0] = initial?, segs[1..last] = any (must be non-empty), segs[last] = final?
+    let count: u64 = segs.len()
+    let initial: Option<Vec<u8>> = if segs[0u64].len() > 0u64 {
+        .Some(segs[0u64].clone())
+    } else {
+        .None
+    }
+    let any: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 1u64..(count - 1u64) {
+        if segs[i].len() == 0u64 {
+            // Consecutive unescaped `**` is invalid in RFC 4511/4515 substring filters.
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        any.push(segs[i].clone())
+    }
+    let final_part: Option<Vec<u8>> = if segs[count - 1u64].len() > 0u64 {
+        .Some(segs[count - 1u64].clone())
+    } else {
+        .None
+    }
+
+    .Substring { attr, initial, any, final: final_part }
+}
+
+priv fn parse_assertion_value(bytes: [u8], mut pos: u64, stop_at_star: bool) -> Vec<u8> fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let out: Vec<u8> = Vec.new<u8>()
+    while pos < n {
+        let b: u8 = bytes[pos]
+        if b == ')' {
+            break
+        }
+        if b == '*' {
+            if stop_at_star {
+                break
+            } else {
+                fail LdapScimError.InvalidLdapFilter { at: pos }
+            }
+        }
+        if b == '(' || b == 0x00u8 {
+            fail LdapScimError.InvalidLdapFilter { at: pos }
+        }
+        if b == '\\' {
+            if pos + 2u64 >= n {
+                fail LdapScimError.InvalidEscape { at: pos }
+            }
+            let hi: u8 = hex_nibble_raw(bytes[pos + 1u64])
+            let lo: u8 = hex_nibble_raw(bytes[pos + 2u64])
+            if hi >= 16u8 || lo >= 16u8 {
+                fail LdapScimError.InvalidEscape { at: pos }
+            }
+            out.push((hi << 4u8) | lo)
+            pos += 3u64
+        } else if b < 0x80u8 {
+            out.push(b)
+            pos += 1u64
+        } else {
+            let mlen: u64 = utf8_multibyte_len(bytes, pos, n)
+            if mlen == 0u64 {
+                fail LdapScimError.InvalidUtf8 { at: pos }
+            }
+            for k in 0u64..mlen {
+                out.push(bytes[pos + k])
+            }
+            pos += mlen
+        }
+    }
+    out
+}
+
+// --- Deterministic RFC 4515 Evaluator ---
+
+/// Deterministically evaluates an RFC 4515 `LdapFilter` against an `LdapEntry`.
+///
+/// Matching semantics:
+/// - Attribute names are matched ASCII case-insensitively (`CN` == `cn`).
+/// - `Present`: true if attribute has at least one value.
+/// - `Eq`: ASCII case-insensitive match against any value of `attr`.
+/// - `Approx`: ASCII case-insensitive match with collapsed/trimmed whitespace.
+/// - `Gte` / `Lte`: ASCII case-insensitive lexicographic ordering (`>=` / `<=`).
+/// - `Substring`: non-overlapping ASCII case-insensitive `initial` + ordered `any` + `final`.
+/// - `Extensible`: honors `caseExactMatch` / `2.5.13.5` (case-sensitive) vs default case-insensitive,
+///   wildcard attribute when `attr` is `.None`, and DN AVA matching when `dn_attrs` is `true`.
+pub fn eval_ldap_filter(filter: LdapFilter, entry: LdapEntry) -> bool {
+    match filter {
+        .And(subs) => {
+            for i in 0u64..subs.len() {
+                if !eval_ldap_filter(subs[i], entry) {
+                    return false
+                }
+            }
+            true
+        },
+        .Or(subs) => {
+            for i in 0u64..subs.len() {
+                if eval_ldap_filter(subs[i], entry) {
+                    return true
+                }
+            }
+            false
+        },
+        .Not(inner) => !eval_ldap_filter(inner.view(), entry),
+        .Present(attr) => entry.has_attr(attr),
+        .Eq { attr, value } => eval_any_attr_eq(entry, attr, value.view_of(), false),
+        .Approx { attr, value } => eval_any_attr_approx(entry, attr, value.view_of()),
+        .Gte { attr, value } => eval_any_attr_ord(entry, attr, value.view_of(), true),
+        .Lte { attr, value } => eval_any_attr_ord(entry, attr, value.view_of(), false),
+        .Substring { attr, initial, any, final } => {
+            for i in 0u64..entry.attrs.len() {
+                if str_eq_ascii_ci(entry.attrs[i].name, attr) {
+                    for j in 0u64..entry.attrs[i].values.len() {
+                        if match_substring_ci(entry.attrs[i].values[j].view_of(), initial, any, final) {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        },
+        .Extensible { attr, matching_rule, dn_attrs, value } => {
+            let exact: bool = match matching_rule {
+                .Some(mr) => str_eq_ascii_ci(mr, "caseExactMatch") || mr == "2.5.13.5",
+                .None => false,
+            }
+            let target: [u8] = value.view_of()
+            // 1. Check entry attributes
+            match attr {
+                .Some(a) => {
+                    if eval_any_attr_eq(entry, a, target, exact) {
+                        return true
+                    }
+                },
+                .None => {
+                    for i in 0u64..entry.attrs.len() {
+                        for j in 0u64..entry.attrs[i].values.len() {
+                            if bytes_match(entry.attrs[i].values[j].view_of(), target, exact) {
+                                return true
+                            }
+                        }
+                    }
+                },
+            }
+            // 2. If `:dn` is enabled and entry carries a DN, check DN AVAs
+            if dn_attrs {
+                if entry.dn is .Some(dn) {
+                    for i in 0u64..dn.rdns.len() {
+                        let rdn: view Rdn = dn.rdns[i]
+                        for j in 0u64..rdn.avas.len() {
+                            let ava: view Ava = rdn.avas[j]
+                            let attr_ok: bool = match attr {
+                                .Some(a) => str_eq_ascii_ci(ava.attr_type, a),
+                                .None => true,
+                            }
+                            if attr_ok && bytes_match(ava.value.as_bytes(), target, exact) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn bytes_match(a: [u8], b: [u8], exact: bool) -> bool {
+    if exact {
+        bytes_cmp_exact(a, b) is .Equal
+    } else {
+        bytes_eq_ascii_ci(a, b)
+    }
+}
+
+priv fn eval_any_attr_eq(entry: LdapEntry, attr: str, target: [u8], exact: bool) -> bool {
+    for i in 0u64..entry.attrs.len() {
+        if str_eq_ascii_ci(entry.attrs[i].name, attr) {
+            for j in 0u64..entry.attrs[i].values.len() {
+                if bytes_match(entry.attrs[i].values[j].view_of(), target, exact) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn normalize_approx_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let in_space: bool = true
+    for i in 0u64..src.len() {
+        let b: u8 = src[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            if !in_space {
+                out.push(' ')
+                in_space = true
+            }
+        } else {
+            out.push(ascii_lower_byte(b))
+            in_space = false
+        }
+    }
+    if out.len() > 0u64 && out[out.len() - 1u64] == ' ' {
+        let _ = out.pop() ?? 0u8
+    }
+    out
+}
+
+priv fn eval_any_attr_approx(entry: LdapEntry, attr: str, target: [u8]) -> bool {
+    let norm_t: Vec<u8> = normalize_approx_bytes(target)
+    for i in 0u64..entry.attrs.len() {
+        if str_eq_ascii_ci(entry.attrs[i].name, attr) {
+            for j in 0u64..entry.attrs[i].values.len() {
+                let norm_v: Vec<u8> = normalize_approx_bytes(entry.attrs[i].values[j].view_of())
+                if norm_v == norm_t {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn eval_any_attr_ord(entry: LdapEntry, attr: str, target: [u8], is_gte: bool) -> bool {
+    for i in 0u64..entry.attrs.len() {
+        if str_eq_ascii_ci(entry.attrs[i].name, attr) {
+            for j in 0u64..entry.attrs[i].values.len() {
+                let ord: Ordering = bytes_cmp_ascii_ci(entry.attrs[i].values[j].view_of(), target)
+                if is_gte {
+                    if ord is .Greater | .Equal { return true }
+                } else {
+                    if ord is .Less | .Equal { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn match_substring_ci(
+    val: [u8],
+    initial: Option<Vec<u8>>,
+    any: Vec<Vec<u8>>,
+    final_part: Option<Vec<u8>>,
+) -> bool {
+    let cursor: u64 = 0u64
+    if initial is .Some(init) {
+        if !bytes_starts_with_ascii_ci(val, init.view_of()) {
+            return false
+        }
+        cursor = init.len()
+    }
+    for i in 0u64..any.len() {
+        let needle: [u8] = any[i].view_of()
+        match bytes_find_from_ascii_ci(val, needle, cursor) {
+            .Some(pos) => {
+                cursor = pos + needle.len()
+            },
+            .None => {
+                return false
+            },
+        }
+    }
+    if final_part is .Some(fin) {
+        let fbytes: [u8] = fin.view_of()
+        if fbytes.len() > val.len() || val.len() - fbytes.len() < cursor {
+            return false
+        }
+        if !bytes_ends_with_ascii_ci(val, fbytes) {
+            return false
+        }
+    }
+    true
+}

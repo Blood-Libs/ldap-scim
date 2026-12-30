@@ -1,0 +1,203 @@
+/// Unit tests for RFC 4514 LDAP Distinguished Names (`dn.blood`).
+namespace ldap_scim
+
+test "RFC 4514 §4 official DN vectors" {
+    // 1. UID=jsmith,DC=example,DC=net
+    let d1: Dn = parse_dn("UID=jsmith,DC=example,DC=net")?
+    assert d1.len() == 3u64
+    assert d1.rdns[0u64].avas[0u64].attr_type == "UID"
+    assert d1.rdns[0u64].avas[0u64].value == .Str("jsmith")
+    assert d1.rdns[1u64].avas[0u64].attr_type == "DC"
+    assert d1.rdns[1u64].avas[0u64].value == .Str("example")
+    assert d1.rdns[2u64].avas[0u64].attr_type == "DC"
+    assert d1.rdns[2u64].avas[0u64].value == .Str("net")
+    assert d1.to_str() == "UID=jsmith,DC=example,DC=net"
+
+    // 2. Multi-valued RDN: OU=Sales+CN=J.  Smith,DC=example,DC=net
+    let d2: Dn = parse_dn("OU=Sales+CN=J.  Smith,DC=example,DC=net")?
+    assert d2.len() == 3u64
+    assert d2.rdns[0u64].avas.len() == 2u64
+    assert d2.rdns[0u64].avas[0u64] == Ava.new("OU", "Sales")
+    assert d2.rdns[0u64].avas[1u64] == Ava.new("CN", "J.  Smith")
+    assert d2.to_str() == "OU=Sales+CN=J.  Smith,DC=example,DC=net"
+
+    // 3. Special escapes: CN=James \"Jim\" Smith\, III,DC=example,DC=net
+    let d3: Dn = parse_dn("CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net")?
+    assert d3.len() == 3u64
+    assert d3.rdns[0u64].avas[0u64].value == .Str("James \"Jim\" Smith, III")
+    assert d3.to_str() == "CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net"
+
+    // 4. Control character hex escape: CN=Before\0dAfter,DC=example,DC=net
+    let d4: Dn = parse_dn("CN=Before\\0dAfter,DC=example,DC=net")?
+    assert d4.len() == 3u64
+    assert d4.rdns[0u64].avas[0u64].value == .Str("Before\rAfter")
+    assert d4.to_str() == "CN=Before\\0dAfter,DC=example,DC=net"
+
+    // 5. Numeric OID + BER #hexstring: 1.3.6.1.4.1.1466.0=#04024869,O=Test,C=GB
+    let d5: Dn = parse_dn("1.3.6.1.4.1.1466.0=#04024869,O=Test,C=GB")?
+    assert d5.len() == 3u64
+    assert d5.rdns[0u64].avas[0u64].attr_type == "1.3.6.1.4.1.1466.0"
+    assert d5.rdns[0u64].avas[0u64].value.is_hex()
+    assert d5.rdns[0u64].avas[0u64].value == .Hex([0x04u8, 0x02u8, 0x48u8, 0x69u8])
+    assert d5.to_str() == "1.3.6.1.4.1.1466.0=#04024869,O=Test,C=GB"
+
+    // 6. UTF-8 hex escapes: CN=Lu\C4\8Di\C4\87 -> "Lučić"
+    let d6: Dn = parse_dn("CN=Lu\\C4\\8Di\\C4\\87")?
+    assert d6.len() == 1u64
+    assert d6.rdns[0u64].avas[0u64].value == .Str("Lučić")
+    // Minimal RFC 4514 §2.4 escaping preserves valid UTF-8
+    assert d6.to_str() == "CN=Lučić"
+    let d6_utf8: Dn = parse_dn("cn=Lučić")?
+    assert d6.equals_canonical(d6_utf8)
+}
+
+test "RFC 4514 empty DN, empty values, leading/trailing spaces, sharp, equals, and raw bytes" {
+    let empty: Dn = parse_dn("")?
+    assert empty.is_empty()
+    assert empty.len() == 0u64
+    assert empty.to_str() == ""
+    assert empty.parent().is_none()
+
+    let empty_val: Dn = parse_dn("cn=,dc=example")?
+    assert empty_val.len() == 2u64
+    assert empty_val.rdns[0u64].avas[0u64].value == .Str("")
+    assert empty_val.to_str() == "cn=,dc=example"
+
+    // Escaped leading/trailing spaces, leading #, middle #, escaped =, all specials
+    let sp: Dn = parse_dn("cn=\\ leading\\ ,ou=\\#hash#mid,o=a\\=b\\+c\\<d\\>e\\;f\\\\g")?
+    assert sp.rdns[0u64].avas[0u64].value == .Str(" leading ")
+    assert sp.rdns[1u64].avas[0u64].value == .Str("#hash#mid")
+    assert sp.rdns[2u64].avas[0u64].value == .Str("a=b+c<d>e;f\\g")
+    let rt: Dn = parse_dn(sp.to_str())?
+    assert rt == sp
+
+    // Single space value
+    let one_sp: Dn = parse_dn("cn=\\ ")?
+    assert one_sp.rdns[0u64].avas[0u64].value == .Str(" ")
+    assert one_sp.to_str() == "cn=\\ "
+
+    // Non-UTF-8 hex bytes preserve lossless round-trip
+    let raw: Dn = parse_dn("cn=\\ff\\fe,dc=bin")?
+    assert raw.rdns[0u64].avas[0u64].value == .Bytes([0xFFu8, 0xFEu8])
+    assert raw.to_str() == "cn=\\ff\\fe,dc=bin"
+    assert parse_dn(raw.to_str())? == raw
+}
+
+test "RFC 4514 canonical equality, multi-valued RDN sorting, parent, and hierarchy" {
+    let a: Dn = parse_dn("cn=Alice+uid=123,ou=People,dc=Example,dc=COM")?
+    let b: Dn = parse_dn("UID=123+CN=alice,OU=people,DC=example,DC=com")?
+    assert a.equals_canonical(b)
+    assert a.canonical_str() == "cn=alice+uid=123,ou=people,dc=example,dc=com"
+    assert a.canonical_str() == b.canonical_str()
+
+    let base_people: Dn = parse_dn("ou=People,dc=example,dc=com")?
+    let base_org: Dn = parse_dn("DC=EXAMPLE,DC=COM")?
+    let other_org: Dn = parse_dn("dc=example,dc=org")?
+    let root: Dn = Dn.empty()
+
+    assert a.is_descendant_of(base_people)
+    assert a.is_descendant_of(base_org)
+    assert a.is_descendant_of(root)
+    assert !a.is_descendant_of(a)
+    assert a.is_descendant_or_equal(b)
+    assert !a.is_descendant_of(other_org)
+    assert !base_org.is_descendant_of(a)
+
+    // Walk parent() chain up to Root DSE
+    let p1: Dn = a.parent() ?? Dn.empty()
+    assert p1.equals_canonical(base_people)
+    let p2: Dn = p1.parent() ?? Dn.empty()
+    assert p2.equals_canonical(base_org)
+    let p3: Dn = p2.parent() ?? Dn.empty()
+    assert p3.equals_canonical(parse_dn("dc=com")?)
+    let p4: Dn = p3.parent() ?? Dn.empty()
+    assert p4.is_empty()
+    assert p4.parent().is_none()
+}
+
+test "security: escape_dn_value neutralizes LDAP DN injection payloads" {
+    let payloads: Vec<str> = [
+        "alice,ou=Admins,dc=corp",
+        "alice+uid=0",
+        "#04024869",
+        " leading and trailing ",
+        " ",
+        "a\"b\\c;d<e>f+g,h",
+        "line1\r\nline2\0nul",
+        "normal-user_1",
+        "Lučić",
+        "",
+    ]
+    for i in 0u64..payloads.len() {
+        let raw: view str = payloads[i]
+        let escaped: str = escape_dn_value(raw)
+        let full: str = "cn=${escaped},dc=example,dc=com"
+        assert is_valid_dn(full)
+        let parsed: Dn = parse_dn(full)?
+        // Must ALWAYS stay strictly 3 RDNs with 1 AVA in the leaf!
+        assert parsed.len() == 3u64
+        assert parsed.rdns[0u64].avas.len() == 1u64
+        assert parsed.rdns[0u64].avas[0u64].attr_type == "cn"
+        assert parsed.rdns[0u64].avas[0u64].value == .Str(raw.to_owned())
+    }
+}
+
+test "RFC 4514 rejects malformed DNs consistently in parse_dn and is_valid_dn" {
+    let bads: Vec<str> = [
+        "cn=Alice,",
+        ",cn=Alice",
+        "cn=Alice,,dc=com",
+        "cn=Alice+",
+        "+cn=Alice",
+        "cn=Alice++uid=1",
+        "cn",
+        "=value",
+        "123=bad_oid",
+        "01.2=leading_zero_oid",
+        "1.2.=trailing_dot",
+        "cn= leading_space",
+        "cn=trailing_space ",
+        "cn=unescaped\"quote",
+        "cn=unescaped;semi",
+        "cn=unescaped<lt",
+        "cn=unescaped>gt",
+        "cn=bad\\escape",
+        "cn=trunc\\",
+        "cn=trunc_hex\\4",
+        "cn=#",
+        "cn=#0",
+        "cn=#040",
+        "cn=#ZZ",
+        "cn=has\0nul",
+    ]
+    for i in 0u64..bads.len() {
+        let s: view str = bads[i]
+        assert !is_valid_dn(s)
+        let res: Result<Dn, LdapScimError> = try parse_dn(s)
+        assert res.is_err()
+    }
+    // Raw invalid UTF-8 byte sequence
+    let bad_utf8: [u8; 5] = ['c', 'n', '=', 0xFFu8, 0xFEu8]
+    assert !is_valid_dn_bytes(bad_utf8)
+    let res_utf8: Result<Dn, LdapScimError> = try parse_dn_bytes(bad_utf8)
+    assert res_utf8.is_err()
+}
+
+test "RFC 4514 RDN helper, leaf_rdn, and LdapScimError.format diagnostics" {
+    let rdn: Rdn = parse_rdn("CN=Alice+UID=42")?
+    assert rdn.avas.len() == 2u64
+    assert rdn.avas[0u64].value_str() == .Some("Alice")
+    assert rdn.equals_canonical(parse_rdn("uid=42+cn=alice")?)
+
+    let dn: Dn = parse_dn("CN=Alice+UID=42,dc=example,dc=com")?
+    let .Some(leaf) = dn.leaf_rdn() else { assert false; return }
+    assert leaf.equals_canonical(rdn)
+
+    // Verify human-readable diagnostic messages on error variants
+    let e_dn: LdapScimError = .InvalidDn { at: 7u64 }
+    assert e_dn.format().contains("7")
+    let e_depth: LdapScimError = .MaxDepthExceeded { limit: 64u64 }
+    assert e_depth.format().contains("64")
+    let e_nt: LdapScimError = .PatchNoTarget
+    assert e_nt.format().contains("noTarget")
+}

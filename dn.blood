@@ -1,0 +1,761 @@
+/// RFC 4514 — Lightweight Directory Access Protocol (LDAP):
+/// String Representation of Distinguished Names (DN).
+///
+/// Implements strict RFC 4514 parsing (descriptive attributes, numeric OIDs, multi-valued RDNs,
+/// `#hexstring` BER values, special escapes, and `\XX` hex-pair decoding), canonical serialization
+/// with minimal §2.4 escaping, anti-DN-injection helpers, hierarchy operations (`parent`,
+/// `is_descendant_of`, `equals_canonical`), and a zero-allocation validator (`is_valid_dn`).
+namespace ldap_scim
+
+/// Attribute value inside an RFC 4514 AttributeValueAssertion (AVA).
+@derive(Eq, Show)
+pub enum AvaValue {
+    /// UTF-8 string value (decoded from RFC 4514 string and escape sequences).
+    Str(str),
+    /// Raw non-UTF-8 byte sequence decoded from `\XX` hex escapes in a string value.
+    Bytes(Vec<u8>),
+    /// BER-encoded binary value represented in RFC 4514 `#hexstring` notation (e.g. `#04024869`).
+    Hex(Vec<u8>),
+}
+
+/// Returns the UTF-8 string view when `v` is `AvaValue.Str`, else `.None`.
+pub fn AvaValue.as_str(v: AvaValue) -> Option<view str> {
+    match v {
+        .Str(s) => .Some(s),
+        .Bytes(_) | .Hex(_) => .None,
+    }
+}
+
+/// Returns a read-only byte slice view of the decoded value bytes.
+pub fn AvaValue.as_bytes(v: AvaValue) -> [u8] from { v } {
+    match v {
+        .Str(s) => s,
+        .Bytes(bs) => bs.view_of(),
+        .Hex(bs) => bs.view_of(),
+    }
+}
+
+/// True iff `v` was encoded as a BER `#hexstring` value.
+pub fn AvaValue.is_hex(v: AvaValue) -> bool {
+    v is .Hex(_)
+}
+
+/// Serializes an `AvaValue` using RFC 4514 §2.4 minimal escaping (or `#hexstring` for BER values).
+pub fn AvaValue.to_str(v: AvaValue) -> str {
+    match v {
+        .Str(s) => escape_dn_value(s),
+        .Bytes(bs) => escape_dn_bytes(bs.view_of()),
+        .Hex(bs) => format_dn_hexstring(bs.view_of()),
+    }
+}
+
+/// Attribute Type and Value pair (`attributeType=attributeValue`) in an RFC 4514 RDN.
+@derive(Eq, Show)
+pub struct Ava {
+    pub attr_type: str,
+    pub value: AvaValue,
+}
+
+/// Creates an `Ava` with a UTF-8 string value.
+pub fn Ava.new(attr_type: str, value: str) -> Ava {
+    Ava { attr_type: attr_type.clone(), value: .Str(value.clone()) }
+}
+
+/// Creates an `Ava` with a raw byte value (converted to `Str` if valid UTF-8, else `Bytes`).
+pub fn Ava.from_bytes(attr_type: str, move value: Vec<u8>) -> Ava {
+    let val: AvaValue = if std.bytes.is_valid_utf8(value.view_of()) {
+        let s: str = std.text.from_utf8(value) ?? ""
+        .Str(s)
+    } else {
+        .Bytes(move value)
+    }
+    Ava { attr_type: attr_type.clone(), value: move val }
+}
+
+/// Creates an `Ava` with a BER `#hexstring` value.
+pub fn Ava.from_hex(attr_type: str, move ber: Vec<u8>) -> Ava {
+    Ava { attr_type: attr_type.clone(), value: .Hex(move ber) }
+}
+
+/// Borrows the UTF-8 string value if `a.value` is `AvaValue.Str`, else `.None`.
+pub fn Ava.value_str(a: Ava) -> Option<view str> {
+    a.value.as_str()
+}
+
+/// Formats `a` in RFC 4514 `type=value` syntax with minimal §2.4 escaping.
+pub fn Ava.to_str(a: Ava) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_ava_formatted(mut out, a, false)
+    out.to_str() ?? ""
+}
+
+/// Relative Distinguished Name (RDN): one or more `Ava` elements joined by `+`.
+@derive(Eq, Show)
+pub struct Rdn {
+    pub avas: Vec<Ava>,
+}
+
+/// Creates a single-valued `Rdn`.
+pub fn Rdn.single(move ava: Ava) -> Rdn {
+    let avas: Vec<Ava> = Vec.with_capacity<Ava>(1u64)
+    avas.push(move ava)
+    Rdn { avas }
+}
+
+/// Creates an `Rdn` from a vector of `Ava` elements.
+pub fn Rdn.new(move avas: Vec<Ava>) -> Rdn {
+    Rdn { avas }
+}
+
+/// Formats an `Rdn` in RFC 4514 syntax (`ava1+ava2+...`).
+pub fn Rdn.to_str(r: Rdn) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_rdn_formatted(mut out, r, false)
+    out.to_str() ?? ""
+}
+
+/// RFC 4514 Distinguished Name (DN): sequence of RDNs from most-specific (leaf, index 0)
+/// to least-specific (root, last index). An empty `Dn` (`rdns.len() == 0`) represents the Root DSE.
+@derive(Eq, Show)
+pub struct Dn {
+    pub rdns: Vec<Rdn>,
+}
+
+/// Creates the empty Root DSE Distinguished Name (`""`).
+pub fn Dn.empty() -> Dn {
+    Dn { rdns: Vec.new<Rdn>() }
+}
+
+/// Creates a `Dn` from a vector of `Rdn` elements (leaf-first order).
+pub fn Dn.new(move rdns: Vec<Rdn>) -> Dn {
+    Dn { rdns }
+}
+
+/// True iff this DN has zero RDNs (Root DSE `""`).
+pub fn Dn.is_empty(d: Dn) -> bool {
+    d.rdns.len() == 0u64
+}
+
+/// Number of RDNs in this DN.
+pub fn Dn.len(d: Dn) -> u64 {
+    d.rdns.len()
+}
+
+/// Borrows the leftmost (most-specific / leaf) RDN, or `.None` for the empty DN.
+pub fn Dn.leaf_rdn(d: Dn) -> Option<view Rdn> {
+    d.rdns.get_view(0u64)
+}
+
+/// Formats `d` in RFC 4514 string representation with minimal §2.4 escaping.
+pub fn Dn.to_str(d: Dn) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..d.rdns.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_rdn_formatted(mut out, d.rdns[i], false)
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats `d` in canonical normalized RFC 4514 form:
+/// lowercased attribute types, canonically sorted multi-valued RDN AVAs, and minimal §2.4 escaping.
+pub fn Dn.canonical_str(d: Dn) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..d.rdns.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_rdn_formatted(mut out, d.rdns[i], true)
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns the parent DN (dropping the leftmost leaf RDN), or `.None` if `d` is already empty (`""`).
+/// For a 1-RDN DN such as `dc=net`, returns `.Some(Dn.empty())` (Root DSE).
+pub fn Dn.parent(d: Dn) -> Option<Dn> {
+    if d.rdns.len() == 0u64 {
+        return .None
+    }
+    let out: Vec<Rdn> = Vec.with_capacity<Rdn>(d.rdns.len() - 1u64)
+    for i in 1u64..d.rdns.len() {
+        out.push(d.rdns[i].clone())
+    }
+    .Some(Dn { rdns: out })
+}
+
+/// Canonical DN equality:
+/// - Attribute types compared ASCII case-insensitively (`CN` == `cn`).
+/// - Multi-valued RDN AVA order is ignored (`cn=Alice+uid=123` == `uid=123+cn=Alice`).
+/// - UTF-8 string values compared ASCII case-insensitively (`CN=Lu\C4\8Di\C4\87` == `cn=Lučić`).
+/// - BER `#hexstring` and raw `Bytes` values compared byte-for-byte.
+pub fn Dn.equals_canonical(a: Dn, b: Dn) -> bool {
+    if a.rdns.len() != b.rdns.len() {
+        return false
+    }
+    for i in 0u64..a.rdns.len() {
+        if !rdn_equals_canonical(a.rdns[i], b.rdns[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff `d` is a strict descendant of `base` in the LDAP DIT hierarchy
+/// (i.e. `d.rdns.len() > base.rdns.len()` and the trailing `base.rdns.len()` RDNs match canonically).
+pub fn Dn.is_descendant_of(d: Dn, base: Dn) -> bool {
+    if d.rdns.len() <= base.rdns.len() {
+        return false
+    }
+    let offset: u64 = d.rdns.len() - base.rdns.len()
+    for i in 0u64..base.rdns.len() {
+        if !rdn_equals_canonical(d.rdns[offset + i], base.rdns[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff `d` is canonically equal to `base` or a strict descendant of `base`.
+pub fn Dn.is_descendant_or_equal(d: Dn, base: Dn) -> bool {
+    d.equals_canonical(base) || d.is_descendant_of(base)
+}
+
+/// Canonical equality on two individual `Ava` values.
+pub fn Ava.equals_canonical(a: Ava, b: Ava) -> bool {
+    ava_equals_canonical(a, b)
+}
+
+/// Canonical equality on two `Rdn` values (order-independent across multi-valued AVAs).
+pub fn Rdn.equals_canonical(a: Rdn, b: Rdn) -> bool {
+    rdn_equals_canonical(a, b)
+}
+
+// --- Anti-Injection & RFC 4514 §2.4 Escaping Helpers ---
+
+/// Escapes a raw UTF-8 string for safe inclusion as an RFC 4514 DN attribute value,
+/// preventing LDAP DN Injection (RFC 4514 §2.4).
+///
+/// Escapes:
+/// - Leading space (`\ `) and leading `#` (`\#`)
+/// - Trailing space (`\ `)
+/// - `"` (`\"`), `+` (`\+`), `,` (`\,`), `;` (`\;`), `<` (`\<`), `>` (`\>`), `\` (`\\`)
+/// - ASCII control characters (`0x00..=0x1F`, `0x7F`) as `\XX` lowercase hex
+/// - Valid non-ASCII UTF-8 characters are preserved unescaped (minimal RFC 4514 §2.4 form).
+pub fn escape_dn_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    push_escaped_dn_utf8(mut out, bytes)
+    out.to_str() ?? ""
+}
+
+/// Escapes arbitrary raw bytes as an RFC 4514 DN string value.
+/// Non-ASCII bytes outside valid UTF-8 and control bytes are emitted as `\XX`.
+pub fn escape_dn_bytes(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    if std.bytes.is_valid_utf8(raw) {
+        push_escaped_dn_utf8(mut out, raw)
+    } else {
+        let n: u64 = raw.len()
+        for i in 0u64..n {
+            let b: u8 = raw[i]
+            let is_first: bool = i == 0u64
+            let is_last: bool = i + 1u64 == n
+            if b >= 0x80u8 || b < 0x20u8 || b == 0x7Fu8 {
+                out.push_byte('\\')
+                push_hex_lower_byte(mut out, b)
+            } else {
+                push_escaped_dn_ascii_byte(mut out, b, is_first, is_last)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_escaped_dn_ascii_byte(mut out: std.bytes.Bytes, b: u8, is_first: bool, is_last: bool) {
+    if b == '"' || b == '+' || b == ',' || b == ';' || b == '<' || b == '>' || b == '\\' {
+        out.push_byte('\\')
+        out.push_byte(b)
+    } else if b == ' ' && (is_first || is_last) {
+        out.push_byte('\\')
+        out.push_byte(' ')
+    } else if b == '#' && is_first {
+        out.push_byte('\\')
+        out.push_byte('#')
+    } else if b < 0x20u8 || b == 0x7Fu8 {
+        out.push_byte('\\')
+        push_hex_lower_byte(mut out, b)
+    } else {
+        out.push_byte(b)
+    }
+}
+
+priv fn push_escaped_dn_utf8(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let n: u64 = bytes.len()
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 {
+            out.push_byte(b)
+        } else {
+            push_escaped_dn_ascii_byte(mut out, b, i == 0u64, i + 1u64 == n)
+        }
+    }
+}
+
+priv fn format_dn_hexstring(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + bytes.len() * 2u64)
+    out.push_byte('#')
+    for i in 0u64..bytes.len() {
+        push_hex_lower_byte(mut out, bytes[i])
+    }
+    out.to_str() ?? "#"
+}
+
+priv fn push_ava_formatted(mut out: std.bytes.Bytes, a: Ava, canonical: bool) {
+    if canonical {
+        let bs: [u8] = a.attr_type
+        for i in 0u64..bs.len() {
+            out.push_byte(ascii_lower_byte(bs[i]))
+        }
+    } else {
+        out.push_str(a.attr_type)
+    }
+    out.push_byte('=')
+    match a.value {
+        .Str(s) => {
+            if canonical {
+                let lowered: str = ascii_to_lower_str(s)
+                push_escaped_dn_utf8(mut out, lowered)
+            } else {
+                push_escaped_dn_utf8(mut out, s)
+            }
+        },
+        .Bytes(bs) => {
+            out.push_str(escape_dn_bytes(bs.view_of()))
+        },
+        .Hex(bs) => {
+            out.push_byte('#')
+            for i in 0u64..bs.len() {
+                push_hex_lower_byte(mut out, bs[i])
+            }
+        },
+    }
+}
+
+priv fn push_rdn_formatted(mut out: std.bytes.Bytes, r: Rdn, canonical: bool) {
+    let n: u64 = r.avas.len()
+    if !canonical || n <= 1u64 {
+        for i in 0u64..n {
+            if i > 0u64 {
+                out.push_byte('+')
+            }
+            push_ava_formatted(mut out, r.avas[i], canonical)
+        }
+        return
+    }
+    // Canonical order: sort AVAs by (lowercase attr_type, value tag, normalized value bytes).
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    // Insertion sort on indices (RDNs typically have 1..4 AVAs).
+    for i in 1u64..n {
+        let key_idx: u64 = order[i]
+        let j: u64 = i
+        while j > 0u64 && ava_cmp_canonical(r.avas[order[j - 1u64]], r.avas[key_idx]) is .Greater {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = key_idx
+    }
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte('+')
+        }
+        push_ava_formatted(mut out, r.avas[order[i]], true)
+    }
+}
+
+priv fn ava_value_tag(v: AvaValue) -> u8 {
+    match v {
+        .Str(_) => 0u8,
+        .Bytes(_) => 1u8,
+        .Hex(_) => 2u8,
+    }
+}
+
+priv fn ava_equals_canonical(a: Ava, b: Ava) -> bool {
+    if !str_eq_ascii_ci(a.attr_type, b.attr_type) {
+        return false
+    }
+    match (a.value, b.value) {
+        (.Str(sa), .Str(sb)) => str_eq_ascii_ci(sa, sb),
+        (.Bytes(ba), .Bytes(bb)) => ba == bb,
+        (.Hex(ha), .Hex(hb)) => ha == hb,
+        _ => false,
+    }
+}
+
+priv fn ava_cmp_canonical(a: Ava, b: Ava) -> Ordering {
+    let tc: Ordering = bytes_cmp_ascii_ci(a.attr_type, b.attr_type)
+    if !(tc is .Equal) { return tc }
+    let ta: u8 = ava_value_tag(a.value)
+    let tb: u8 = ava_value_tag(b.value)
+    if ta < tb { return .Less }
+    if ta > tb { return .Greater }
+    match (a.value, b.value) {
+        (.Str(sa), .Str(sb)) => bytes_cmp_ascii_ci(sa, sb),
+        (.Bytes(ba), .Bytes(bb)) => bytes_cmp_exact(ba.view_of(), bb.view_of()),
+        (.Hex(ha), .Hex(hb)) => bytes_cmp_exact(ha.view_of(), hb.view_of()),
+        _ => .Equal,
+    }
+}
+
+priv fn rdn_equals_canonical(a: Rdn, b: Rdn) -> bool {
+    let n: u64 = a.avas.len()
+    if n != b.avas.len() {
+        return false
+    }
+    if n == 1u64 {
+        return ava_equals_canonical(a.avas[0u64], b.avas[0u64])
+    }
+    // Bijection match (handles multi-valued RDNs in any order, even with duplicate attr types).
+    let used: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let matched: bool = for j in 0u64..n {
+            if !used[j] && ava_equals_canonical(a.avas[i], b.avas[j]) {
+                used[j] = true
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+// --- RFC 4514 Strict Parser ---
+
+@inline
+priv fn is_dn_special_escape(b: u8) -> bool {
+    b == '\\'
+        || b == '"'
+        || b == '+'
+        || b == ','
+        || b == ';'
+        || b == '<'
+        || b == '>'
+        || b == ' '
+        || b == '#'
+        || b == '='
+}
+
+/// Parses an RFC 4514 Distinguished Name from a UTF-8 string.
+pub fn parse_dn(s: str) -> Dn fails { LdapScimError } {
+    parse_dn_bytes(s)?
+}
+
+/// Parses an RFC 4514 Distinguished Name from raw bytes.
+pub fn parse_dn_bytes(bytes: [u8]) -> Dn fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return Dn.empty()
+    }
+    let rdns: Vec<Rdn> = Vec.new<Rdn>()
+    let pos: u64 = 0u64
+    while true {
+        let rdn: Rdn = parse_rdn_at(bytes, mut pos)?
+        rdns.push(move rdn)
+        if pos == n {
+            break
+        }
+        if bytes[pos] != ',' {
+            fail LdapScimError.InvalidDn { at: pos }
+        }
+        pos += 1u64
+        if pos == n {
+            // Trailing comma with no following RDN is invalid in RFC 4514.
+            fail LdapScimError.InvalidDn { at: pos }
+        }
+    }
+    Dn { rdns }
+}
+
+/// Parses a single RFC 4514 Relative Distinguished Name (e.g. `cn=Alice` or `cn=Alice+uid=123`).
+pub fn parse_rdn(s: str) -> Rdn fails { LdapScimError } {
+    let bytes: [u8] = s
+    if bytes.len() == 0u64 {
+        fail LdapScimError.Empty
+    }
+    let pos: u64 = 0u64
+    let rdn: Rdn = parse_rdn_at(bytes, mut pos)?
+    if pos != bytes.len() {
+        fail LdapScimError.InvalidDn { at: pos }
+    }
+    rdn
+}
+
+priv fn parse_rdn_at(bytes: [u8], mut pos: u64) -> Rdn fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let avas: Vec<Ava> = Vec.new<Ava>()
+    while true {
+        let ava: Ava = parse_ava_at(bytes, mut pos)?
+        avas.push(move ava)
+        if pos < n && bytes[pos] == '+' {
+            pos += 1u64
+            if pos == n {
+                fail LdapScimError.InvalidDn { at: pos }
+            }
+        } else {
+            break
+        }
+    }
+    Rdn { avas }
+}
+
+priv fn parse_ava_at(bytes: [u8], mut pos: u64) -> Ava fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let type_start: u64 = pos
+    while pos < n && bytes[pos] != '=' && bytes[pos] != ',' && bytes[pos] != '+' {
+        pos += 1u64
+    }
+    if pos >= n || bytes[pos] != '=' {
+        fail LdapScimError.InvalidDn { at: pos }
+    }
+    let type_end: u64 = pos
+    if !is_valid_oid_slice(bytes, type_start, type_end) {
+        fail LdapScimError.InvalidAttributeType { at: type_start }
+    }
+    let attr_type: str = slice_to_str(bytes, type_start, type_end)?
+    pos += 1u64 // consume '='
+
+    // Empty attribute value (`cn=` or `cn=,dc=example`)
+    if pos == n || bytes[pos] == ',' || bytes[pos] == '+' {
+        return Ava { attr_type, value: .Str("") }
+    }
+
+    // BER `#hexstring`
+    if bytes[pos] == '#' {
+        let sharp_at: u64 = pos
+        pos += 1u64
+        let hex_start: u64 = pos
+        let raw_hex: Vec<u8> = Vec.new<u8>()
+        while pos < n && bytes[pos] != ',' && bytes[pos] != '+' {
+            let hi: u8 = hex_nibble_raw(bytes[pos])
+            if hi >= 16u8 {
+                fail LdapScimError.InvalidHexString { at: pos }
+            }
+            if pos + 1u64 >= n {
+                fail LdapScimError.InvalidHexString { at: pos }
+            }
+            let lo: u8 = hex_nibble_raw(bytes[pos + 1u64])
+            if lo >= 16u8 {
+                fail LdapScimError.InvalidHexString { at: pos + 1u64 }
+            }
+            raw_hex.push((hi << 4u8) | lo)
+            pos += 2u64
+        }
+        if pos == hex_start {
+            fail LdapScimError.InvalidHexString { at: sharp_at }
+        }
+        return Ava { attr_type, value: .Hex(move raw_hex) }
+    }
+
+    // Regular RFC 4514 `string` value
+    let buf_out: Vec<u8> = Vec.new<u8>()
+    let is_first: bool = true
+    let last_unescaped_space: bool = false
+    let last_space_at: u64 = pos
+
+    while pos < n && bytes[pos] != ',' && bytes[pos] != '+' {
+        let b: u8 = bytes[pos]
+        if b == '\\' {
+            if pos + 1u64 >= n {
+                fail LdapScimError.InvalidEscape { at: pos }
+            }
+            let nxt: u8 = bytes[pos + 1u64]
+            if is_dn_special_escape(nxt) {
+                buf_out.push(nxt)
+                pos += 2u64
+                is_first = false
+                last_unescaped_space = false
+            } else {
+                let hi: u8 = hex_nibble_raw(nxt)
+                if hi >= 16u8 || pos + 2u64 >= n {
+                    fail LdapScimError.InvalidEscape { at: pos }
+                }
+                let lo: u8 = hex_nibble_raw(bytes[pos + 2u64])
+                if lo >= 16u8 {
+                    fail LdapScimError.InvalidEscape { at: pos }
+                }
+                buf_out.push((hi << 4u8) | lo)
+                pos += 3u64
+                is_first = false
+                last_unescaped_space = false
+            }
+        } else if b == 0x00u8 || b == '"' || b == ';' || b == '<' || b == '>' {
+            fail LdapScimError.InvalidDn { at: pos }
+        } else if is_first && b == ' ' {
+            fail LdapScimError.InvalidDn { at: pos }
+        } else if b < 0x80u8 {
+            buf_out.push(b)
+            if b == ' ' {
+                last_unescaped_space = true
+                last_space_at = pos
+            } else {
+                last_unescaped_space = false
+            }
+            pos += 1u64
+            is_first = false
+        } else {
+            let mlen: u64 = utf8_multibyte_len(bytes, pos, n)
+            if mlen == 0u64 {
+                fail LdapScimError.InvalidUtf8 { at: pos }
+            }
+            for k in 0u64..mlen {
+                buf_out.push(bytes[pos + k])
+            }
+            pos += mlen
+            is_first = false
+            last_unescaped_space = false
+        }
+    }
+
+    if last_unescaped_space {
+        fail LdapScimError.InvalidDn { at: last_space_at }
+    }
+
+    let val: AvaValue = if std.bytes.is_valid_utf8(buf_out.view_of()) {
+        let s: str = std.text.from_utf8(buf_out) ?? ""
+        .Str(s)
+    } else {
+        .Bytes(move buf_out)
+    }
+    Ava { attr_type, value: move val }
+}
+
+// --- Zero-Allocation RFC 4514 Validator (`@budget(max_heap_allocs: 0)`) ---
+
+/// Validates whether `s` is a strictly valid RFC 4514 Distinguished Name.
+/// Performs **zero heap allocations** (verified under `@budget(max_heap_allocs: 0)`)
+/// and matches `parse_dn(s).is_ok()` on all inputs.
+pub fn is_valid_dn(s: str) -> bool {
+    is_valid_dn_bytes(s)
+}
+
+/// Validates whether `bytes` is a strictly valid RFC 4514 Distinguished Name.
+/// Performs **zero heap allocations** and matches `parse_dn_bytes(bytes).is_ok()`.
+pub fn is_valid_dn_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return true
+    }
+    let pos: u64 = 0u64
+    while true {
+        if !validate_rdn_at(bytes, mut pos) {
+            return false
+        }
+        if pos == n {
+            return true
+        }
+        if bytes[pos] != ',' {
+            return false
+        }
+        pos += 1u64
+        if pos == n {
+            return false
+        }
+    }
+    false
+}
+
+priv fn validate_rdn_at(bytes: [u8], mut pos: u64) -> bool {
+    let n: u64 = bytes.len()
+    while true {
+        if !validate_ava_at(bytes, mut pos) {
+            return false
+        }
+        if pos < n && bytes[pos] == '+' {
+            pos += 1u64
+            if pos == n {
+                return false
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_ava_at(bytes: [u8], mut pos: u64) -> bool {
+    let n: u64 = bytes.len()
+    let type_start: u64 = pos
+    while pos < n && bytes[pos] != '=' && bytes[pos] != ',' && bytes[pos] != '+' {
+        pos += 1u64
+    }
+    if pos >= n || bytes[pos] != '=' {
+        return false
+    }
+    if !is_valid_oid_slice(bytes, type_start, pos) {
+        return false
+    }
+    pos += 1u64 // consume '='
+
+    if pos == n || bytes[pos] == ',' || bytes[pos] == '+' {
+        return true
+    }
+
+    if bytes[pos] == '#' {
+        pos += 1u64
+        let hex_start: u64 = pos
+        while pos < n && bytes[pos] != ',' && bytes[pos] != '+' {
+            if !is_hex_byte(bytes[pos]) || pos + 1u64 >= n || !is_hex_byte(bytes[pos + 1u64]) {
+                return false
+            }
+            pos += 2u64
+        }
+        return pos > hex_start
+    }
+
+    let is_first: bool = true
+    let last_unescaped_space: bool = false
+    while pos < n && bytes[pos] != ',' && bytes[pos] != '+' {
+        let b: u8 = bytes[pos]
+        if b == '\\' {
+            if pos + 1u64 >= n {
+                return false
+            }
+            let nxt: u8 = bytes[pos + 1u64]
+            if is_dn_special_escape(nxt) {
+                pos += 2u64
+                is_first = false
+                last_unescaped_space = false
+            } else if is_hex_byte(nxt) && pos + 2u64 < n && is_hex_byte(bytes[pos + 2u64]) {
+                pos += 3u64
+                is_first = false
+                last_unescaped_space = false
+            } else {
+                return false
+            }
+        } else if b == 0x00u8 || b == '"' || b == ';' || b == '<' || b == '>' {
+            return false
+        } else if is_first && b == ' ' {
+            return false
+        } else if b < 0x80u8 {
+            last_unescaped_space = b == ' '
+            pos += 1u64
+            is_first = false
+        } else {
+            let mlen: u64 = utf8_multibyte_len(bytes, pos, n)
+            if mlen == 0u64 {
+                return false
+            }
+            pos += mlen
+            is_first = false
+            last_unescaped_space = false
+        }
+    }
+
+    !last_unescaped_space
+}

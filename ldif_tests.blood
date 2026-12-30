@@ -1,0 +1,190 @@
+/// Unit tests for RFC 2849 LDAP Data Interchange Format (LDIF) (`ldif.blood`).
+namespace ldap_scim
+
+test "RFC 2849 Example 1 & 2: content entries, comments, and folded lines" {
+    let ex1: str = "version: 1\ndn: cn=Barbara Jensen, ou=Product Development, dc=airius, dc=com\nobjectclass: top\nobjectclass: person\nobjectclass: organizationalPerson\ncn: Barbara Jensen\ncn: Barbara J Jensen\ncn: Babs Jensen\nsn: Jensen\nuid: bjensen\ntelephonenumber: +1 408 555 1212\ndescription: A big sailing fan.\n\ndn: cn=Bjorn Jensen, ou=Accounting, dc=airius, dc=com\nobjectclass: top\nobjectclass: person\nobjectclass: organizationalPerson\ncn: Bjorn Jensen\nsn: Jensen\ntelephonenumber: +1 408 555 1212\n"
+
+    let doc1: LdifDocument = parse_ldif(ex1)?
+    assert doc1.version == .Some(1u64)
+    let entries1: Vec<LdifEntry> = doc1.entries()
+    assert entries1.len() == 2u64
+    assert entries1[0u64].dn == "cn=Barbara Jensen, ou=Product Development, dc=airius, dc=com"
+    assert entries1[0u64].get_values("cn").len() == 3u64
+    assert entries1[0u64].get_values("cn")[2u64] == .Text("Babs Jensen")
+    assert entries1[1u64].dn == "cn=Bjorn Jensen, ou=Accounting, dc=airius, dc=com"
+
+    // Example 2: folded attribute line + folded comment + CRLF
+    let ex2: str = "# Leading comment\r\n# that is also folded\r\n onto a continuation line\r\nversion: 1\r\n\r\ndn: cn=Barbara Jensen, ou=Product Development, dc=airius, dc=com\r\nobjectclass: top\r\nobjectclass: person\r\ncn: Barbara Jensen\r\ndescription: Babs is a big sailing fan, and travels extensively in sea\r\n rch of perfect sailing conditions.\r\ntitle: Product Manager, Rod and Reel Division\r\n"
+
+    let doc2: LdifDocument = parse_ldif(ex2)?
+    assert doc2.version == .Some(1u64)
+    let entries2: Vec<LdifEntry> = doc2.entries()
+    assert entries2.len() == 1u64
+    let desc: Vec<LdifValue> = entries2[0u64].get_values("description")
+    assert desc.len() == 1u64
+    assert desc[0u64] == .Text("Babs is a big sailing fan, and travels extensively in search of perfect sailing conditions.")
+}
+
+test "RFC 2849 Example 4: Base64 dn:: and Japanese UTF-8 attributes with options" {
+    // Official RFC 2849 Example 4 Base64 encodings
+    let ex4: str = "version: 1\ndn:: b3U95Za25qWt6YOoLG89QWlyaXVz\n# dn:: ou=営業部,o=Airius\nobjectclass: top\nobjectclass: organizationalUnit\nou:: 5Za25qWt6YOo\nou;lang-ja:: 5Za25qWt6YOo\nou;lang-ja;phonetic:: 44GI44GE44GO44KH44GG44G2\nou;lang-en: Sales\ndescription: Japanese office\n"
+
+    let doc: LdifDocument = parse_ldif(ex4)?
+    let entries: Vec<LdifEntry> = doc.entries()
+    assert entries.len() == 1u64
+    assert entries[0u64].dn == "ou=営業部,o=Airius"
+    assert entries[0u64].get_values("ou")[0u64] == .Text("営業部")
+    assert entries[0u64].get_values("ou;lang-ja")[0u64] == .Text("営業部")
+    assert entries[0u64].get_values("ou;lang-ja;phonetic")[0u64] == .Text("えいぎょうぶ")
+    assert entries[0u64].get_values("ou;lang-en")[0u64] == .Text("Sales")
+
+    // Verify dn parses cleanly as RFC 4514 DN AND bridges to LdapEntry evaluator!
+    let ldap_e: LdapEntry = entries[0u64].to_ldap_entry()?
+    assert eval_ldap_filter(parse_ldap_filter("(&(ou;lang-en=sales)(ou:dn:=営業部))")?, ldap_e)
+
+    // Canonical writer MUST auto-Base64 dn:: and ou:: and round-trip identically!
+    let formatted: str = format_ldif(doc)
+    assert formatted.contains("dn:: b3U95Za25qWt6YOoLG89QWlyaXVz")
+    assert formatted.contains("ou:: 5Za25qWt6YOo")
+    assert parse_ldif(formatted)? == doc
+}
+
+test "RFC 2849 Example 5: Base64 control chars, binary payload, and URL reference" {
+    // Base64 of "Line1\rLine2" = "TGluZTENTGluZTI="
+    // Non-UTF-8 binary JPEG header bytes: 0xFF 0xD8 0xFF 0xE0 = "/9j/4A=="
+    let ex5: str = "version: 1\ndn: cn=Fiona Jensen, ou=Marketing, dc=airius, dc=com\nobjectclass: top\nobjectclass: person\ncn: Fiona Jensen\ndescription:: TGluZTENTGluZTI=\njpegphoto:: /9j/4A==\nseeAlso:< file:///usr/local/directory/photos/fiona.jpg\n"
+
+    let doc: LdifDocument = parse_ldif(ex5)?
+    let entries: Vec<LdifEntry> = doc.entries()
+    assert entries.len() == 1u64
+    assert entries[0u64].get_values("description")[0u64] == .Text("Line1\rLine2")
+    assert entries[0u64].get_values("jpegphoto")[0u64] == .Bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8])
+    assert entries[0u64].get_values("seeAlso")[0u64] == .Url("file:///usr/local/directory/photos/fiona.jpg")
+    assert entries[0u64].get_values("seeAlso")[0u64].is_url()
+
+    let formatted: str = format_ldif(doc)
+    assert formatted.contains("description:: TGluZTENTGluZTI=")
+    assert formatted.contains("jpegphoto:: /9j/4A==")
+    assert formatted.contains("seeAlso:< file:///usr/local/directory/photos/fiona.jpg")
+    assert parse_ldif(formatted)? == doc
+}
+
+test "RFC 2849 Example 6 & 7: change records (add, delete, modify, modrdn, moddn, control)" {
+    let ex6: str = "version: 1\n# Add a new entry\ndn: cn=Fiona Jensen, ou=Marketing, dc=airius, dc=com\nchangetype: add\nobjectclass: top\nobjectclass: person\ncn: Fiona Jensen\nsn: Jensen\n\n# Delete an existing entry\ndn: cn=Robert Jensen, ou=Marketing, dc=airius, dc=com\nchangetype: delete\n\n# Modify an entry's relative distinguished name\ndn: cn=Paul Jensen, ou=Product Development, dc=airius, dc=com\nchangetype: modrdn\nnewrdn: cn=Paula Jensen\ndeleteoldrdn: 1\n\n# Rename an entry and move all of its children to a new location\ndn: ou=PD Accountants, ou=Product Development, dc=airius, dc=com\nchangetype: moddn\nnewrdn: ou=Product Development Accountants\ndeleteoldrdn: 0\nnewsuperior: ou=Accounting, dc=airius, dc=com\n\n# Modify an entry: add, replace, and delete attributes\ndn: cn=Paula Jensen, ou=Product Development, dc=airius, dc=com\nchangetype: modify\nadd: postaladdress\npostaladdress: 123 Anystreet $ Sunnyvale, CA $ 94086\n-\ndelete: description\n-\nreplace: telephonenumber\ntelephonenumber: +1 408 555 1234\ntelephonenumber: +1 408 555 5678\n-\ndelete: facsimiletelephonenumber\nfacsimiletelephonenumber: +1 408 555 9876\n-\n\n# Delete with RFC 2849 Example 7 control\ndn: ou=Product Development, dc=airius, dc=com\ncontrol: 1.2.840.113556.1.4.805 true\nchangetype: delete\n"
+
+    let doc: LdifDocument = parse_ldif(ex6)?
+    let chgs: Vec<LdifChangeRecord> = doc.changes()
+    assert chgs.len() == 6u64
+
+    // 0: add
+    match chgs[0u64].change {
+        .Add(attrs) => assert attrs.len() == 3u64,
+        _ => assert false,
+    }
+
+    // 1: delete
+    assert chgs[1u64].change is .Delete
+
+    // 2: modrdn
+    assert chgs[2u64].change == .ModRdn {
+        new_rdn: "cn=Paula Jensen",
+        delete_old_rdn: true,
+        new_superior: .None,
+    }
+
+    // 3: moddn with newsuperior
+    assert chgs[3u64].change == .ModDn {
+        new_rdn: "ou=Product Development Accountants",
+        delete_old_rdn: false,
+        new_superior: .Some("ou=Accounting, dc=airius, dc=com"),
+    }
+
+    // 4: modify with 4 mod-specs
+    match chgs[4u64].change {
+        .Modify(mods) => {
+            assert mods.len() == 4u64
+            assert mods[0u64].op == .Add
+            assert mods[0u64].attr == "postaladdress"
+            assert mods[0u64].values.len() == 1u64
+            assert mods[1u64].op == .Delete
+            assert mods[1u64].attr == "description"
+            assert mods[1u64].values.len() == 0u64
+            assert mods[2u64].op == .Replace
+            assert mods[2u64].values.len() == 2u64
+            assert mods[3u64].op == .Delete
+            assert mods[3u64].values.len() == 1u64
+        },
+        _ => assert false,
+    }
+
+    // 5: delete with control
+    assert chgs[5u64].controls.len() == 1u64
+    assert chgs[5u64].controls[0u64].oid == "1.2.840.113556.1.4.805"
+    assert chgs[5u64].controls[0u64].criticality == .Some(true)
+    assert chgs[5u64].change is .Delete
+
+    // Canonical writer round-trips all 6 change records losslessly!
+    let formatted: str = format_ldif(doc)
+    assert parse_ldif(formatted)? == doc
+}
+
+test "RFC 2849 canonical writer enforces 76-column line folding and auto-Base64" {
+    let doc: LdifDocument = LdifDocument.with_version(1u64)
+    let e: LdifEntry = LdifEntry.new("cn=Very Long User Name For Testing Seventy Six Column Automatic Line Folding,ou=Engineering,dc=example,dc=com")
+    e.add_text("description", "This description intentionally exceeds seventy six columns by a very large margin so that format_ldif must insert folded continuation lines.")
+    e.add_text("leadSpace", " starts with space")
+    e.add_text("leadColon", ":starts with colon")
+    e.add_text("leadLt", "<starts with lt")
+    e.add_text("trailSpace", "ends with space ")
+    e.add_text("emptyVal", "")
+    doc.records.push(.Content(move e))
+
+    let formatted: str = format_ldif(doc)
+    let lines: Vec<str> = formatted.lines()
+    for i in 0u64..lines.len() {
+        assert lines[i].len() <= 76u64
+    }
+    // Unsafe values must be Base64-encoded (`::`)
+    assert formatted.contains("leadSpace:: ")
+    assert formatted.contains("leadColon:: ")
+    assert formatted.contains("leadLt:: ")
+    assert formatted.contains("trailSpace:: ")
+    assert formatted.contains("emptyVal:\n")
+    // Exact round-trip!
+    assert parse_ldif(formatted)? == doc
+}
+
+test "RFC 2849 rejects malformed LDIF inputs" {
+    let bads: Vec<str> = [
+        "version: 2\ndn: cn=a\ncn: a\n",
+        "version: abc\ndn: cn=a\ncn: a\n",
+        " leading continuation on first line\n",
+        "dn: cn=a\n\n orphaned continuation\n",
+        "cn: missing_dn_first\n",
+        "dn: cn=only_dn_no_attrs\n",
+        "dn:: !!!not_base64!!!\ncn: a\n",
+        "dn: cn=a\nchangetype: delete\ncn: extra_line_forbidden\n",
+        "dn: cn=a\nchangetype: modify\nadd: cn\ncn: missing_dash\n",
+        "dn: cn=a\nchangetype: modify\nadd: cn\nsn: mismatched_attr\n-\n",
+        "dn: cn=a\nchangetype: modrdn\nnewrdn: cn=b\ndeleteoldrdn: 2\n",
+        "dn: cn=a\ncontrol: 1.2.3.4 true\ncn: control_without_changetype\n",
+        "dn: cn=a\rbad_bare_cr\n",
+    ]
+    for i in 0u64..bads.len() {
+        let res: Result<LdifDocument, LdapScimError> = try parse_ldif(bads[i])
+        assert res.is_err()
+    }
+}
+
+test "RFC 2849 empty, comment-only, and version-only documents" {
+    let d_empty: LdifDocument = parse_ldif("")?
+    assert d_empty.version.is_none()
+    assert d_empty.records.len() == 0u64
+
+    let d_comments: LdifDocument = parse_ldif("# comment 1\n# comment 2\n  folded comment\n\n")?
+    assert d_comments.records.len() == 0u64
+
+    let d_ver: LdifDocument = parse_ldif("version: 1\n")?
+    assert d_ver.version == .Some(1u64)
+    assert d_ver.records.len() == 0u64
+}

@@ -1,0 +1,353 @@
+/// Unit tests for RFC 7644 SCIM 2.0 Filtering (§3.4.2.2) & PatchOp Engine (§3.5.2) (`scim.blood`).
+namespace ldap_scim
+
+priv fn sample_scim_user_json() -> std.json.Value fails { std.json.Bad } {
+    let raw: str = """
+    {
+      "schemas": [
+        "urn:ietf:params:scim:schemas:core:2.0:User",
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
+      ],
+      "id": "2819c223-7f76-453a-919d-413861904646",
+      "userName": "bjensen@example.com",
+      "displayName": "Babs Jensen",
+      "title": "Tour Guide",
+      "userType": "Employee",
+      "active": true,
+      "age": 34,
+      "score": 98.5,
+      "nickName": "",
+      "locale": null,
+      "name": {
+        "formatted": "Ms. Barbara J Jensen, III",
+        "familyName": "Jensen",
+        "givenName": "Barbara",
+        "honorificPrefix": "Ms."
+      },
+      "emails": [
+        { "value": "bjensen@example.com", "type": "work", "primary": true },
+        { "value": "babs@jensen.org", "type": "home", "primary": false }
+      ],
+      "groups": [
+        { "value": "g-eng", "display": "Engineering" },
+        { "value": "g-all", "display": "All Hands" }
+      ],
+      "meta": {
+        "resourceType": "User",
+        "lastModified": "2025-05-13T04:42:34Z"
+      },
+      "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": {
+        "employeeNumber": "701984",
+        "department": "Eng",
+        "manager": {
+          "value": "26118915",
+          "displayName": "John Smith"
+        }
+      }
+    }
+    """
+    std.json.Value.parse(raw)?
+}
+
+test "RFC 7644 §3.4.2.2 official filter syntax, operators, URN paths, and precedence" {
+    let filters: Vec<str> = [
+        "userName eq \"bjensen\"",
+        "name.familyName co \"O'Malley\"",
+        "userName sw \"J\"",
+        "urn:ietf:params:scim:schemas:core:2.0:User:userName sw \"J\"",
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department eq \"Eng\"",
+        "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager.displayName sw \"John\"",
+        "title pr",
+        "meta.lastModified gt \"2011-05-13T04:42:34Z\"",
+        "meta.lastModified ge \"2011-05-13T04:42:34Z\"",
+        "meta.lastModified lt \"2011-05-13T04:42:34Z\"",
+        "meta.lastModified le \"2011-05-13T04:42:34Z\"",
+        "title pr and userType eq \"Employee\"",
+        "title pr or userType eq \"Intern\"",
+        "schemas eq \"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User\"",
+        "userType eq \"Employee\" and (emails co \"example.com\" or emails.value co \"example.org\")",
+        "userType ne \"Employee\" and not (emails co \"example.com\" or emails.value co \"example.org\")",
+        "userType eq \"Employee\" and (emails.type eq \"work\")",
+        "userType eq \"Employee\" and emails[type eq \"work\" and value co \"@example.com\"]",
+        "emails[type eq \"work\" and value co \"@example.com\"] or ims[type eq \"xmpp\" and value co \"@foo.com\"]",
+    ]
+
+    for i in 0u64..filters.len() {
+        let f: ScimFilter = parse_scim_filter(filters[i])?
+        let formatted: str = f.to_str()
+        assert parse_scim_filter(formatted)? == f
+    }
+
+    // Operator case-insensitivity and precedence: `(...) > not > and > or`
+    // `a EQ 1 OR b EQ 2 AND NOT (c EQ 3)` == `Or(a=1, And(b=2, Not(c=3)))`
+    let prec: ScimFilter = parse_scim_filter("a EQ 1 OR b EQ 2 AND NOT (c EQ 3)")?
+    match prec {
+        .Or { left, right } => {
+            assert left.view() == .Compare {
+                path: ScimAttrPath.simple("a"),
+                op: .Eq,
+                value: ScimValue.from_i64(1i64),
+            }
+            match right.view() {
+                .And { left: al, right: ar } => {
+                    assert al.view() == .Compare {
+                        path: ScimAttrPath.simple("b"),
+                        op: .Eq,
+                        value: ScimValue.from_i64(2i64),
+                    }
+                    assert ar.view() is .Not(_)
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "RFC 7644 §3.4.2.2 deterministic evaluator over std.json.Value" {
+    let user: std.json.Value = sample_scim_user_json()?
+
+    // Case-insensitive string operators (eq, ne, co, sw, ew)
+    assert eval_scim_filter(parse_scim_filter("userName eq \"BJENSEN@EXAMPLE.COM\"")?, user)
+    assert eval_scim_filter(parse_scim_filter("userName sw \"bjensen\"")?, user)
+    assert eval_scim_filter(parse_scim_filter("userName ew \"@EXAMPLE.COM\"")?, user)
+    assert eval_scim_filter(parse_scim_filter("name.familyName co \"ENS\"")?, user)
+    assert eval_scim_filter(parse_scim_filter("userType ne \"Contractor\"")?, user)
+    assert !eval_scim_filter(parse_scim_filter("userType ne \"employee\"")?, user)
+
+    // Presence (`pr`): non-empty strings, bools (even false), numbers are present; null/""/missing are NOT
+    assert eval_scim_filter(parse_scim_filter("title pr")?, user)
+    assert eval_scim_filter(parse_scim_filter("active pr")?, user)
+    assert !eval_scim_filter(parse_scim_filter("nickName pr")?, user)
+    assert !eval_scim_filter(parse_scim_filter("locale pr")?, user)
+    assert !eval_scim_filter(parse_scim_filter("nonExistent pr")?, user)
+
+    // Boolean, null, numeric, and ISO-8601 timestamp ordering
+    assert eval_scim_filter(parse_scim_filter("active eq true")?, user)
+    assert !eval_scim_filter(parse_scim_filter("active eq false")?, user)
+    assert eval_scim_filter(parse_scim_filter("locale eq null")?, user)
+    assert eval_scim_filter(parse_scim_filter("age gt 30 and age le 34")?, user)
+    assert eval_scim_filter(parse_scim_filter("score ge 98.5 and score lt 100")?, user)
+    assert eval_scim_filter(parse_scim_filter("meta.lastModified gt \"2025-01-01T00:00:00Z\"")?, user)
+    assert !eval_scim_filter(parse_scim_filter("meta.lastModified lt \"2025-01-01T00:00:00Z\"")?, user)
+
+    // URN schema prefixes: both core fallback and nested enterprise extension object
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:core:2.0:User:userName sw \"bj\"")?,
+        user,
+    )
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department eq \"eng\"")?,
+        user,
+    )
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager.displayName co \"smith\"")?,
+        user,
+    )
+
+    // Multi-valued attribute traversal (`emails.value`) vs correlated `valuePath` (`emails[...]`)
+    assert eval_scim_filter(parse_scim_filter("emails.value ew \"jensen.org\"")?, user)
+    assert eval_scim_filter(parse_scim_filter("emails[type eq \"work\" and value co \"@example.com\"]")?, user)
+    assert eval_scim_filter(parse_scim_filter("groups[display eq \"Engineering\"]")?, user)
+    // Cross-element mismatch MUST return false in valuePath! (`type == "work"` is `@example.com`, NOT `jensen.org`)
+    assert !eval_scim_filter(parse_scim_filter("emails[type eq \"work\" and value co \"jensen.org\"]")?, user)
+    // Whereas `not (...)` negates properly
+    assert eval_scim_filter(parse_scim_filter("not (emails[type eq \"work\" and value co \"jensen.org\"])")?, user)
+}
+
+test "RFC 7644 §3.5.2 PatchOp engine: add, replace, remove on objects, URNs, and array valuePaths" {
+    let user: std.json.Value = sample_scim_user_json()?
+
+    let patch_json: str = """
+    {
+      "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+      "Operations": [
+        {
+          "op": "replace",
+          "path": "displayName",
+          "value": "Barbara Jensen"
+        },
+        {
+          "op": "add",
+          "path": "name.middleName",
+          "value": "Jane"
+        },
+        {
+          "op": "replace",
+          "path": "emails[type eq \\"work\\"].value",
+          "value": "barbara.jensen@example.com"
+        },
+        {
+          "op": "add",
+          "path": "emails",
+          "value": [
+            { "value": "bjensen@corp.io", "type": "other", "primary": false },
+            { "value": "babs@jensen.org", "type": "home", "primary": false }
+          ]
+        },
+        {
+          "op": "remove",
+          "path": "groups[value eq \\"g-all\\"]"
+        },
+        {
+          "op": "remove",
+          "path": "name.honorificPrefix"
+        },
+        {
+          "op": "replace",
+          "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department",
+          "value": "Platform Security"
+        },
+        {
+          "op": "add",
+          "value": {
+            "nickName": "Babs",
+            "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": {
+              "costCenter": "CC-42"
+            }
+          }
+        }
+      ]
+    }
+    """
+
+    let ops: Vec<PatchOperation> = parse_scim_patch_request(patch_json)?
+    assert ops.len() == 8u64
+
+    let patched: std.json.Value = apply_scim_patch(user, ops.view_of())?
+
+    // Original user MUST remain untouched!
+    assert eval_scim_filter(parse_scim_filter("displayName eq \"Babs Jensen\"")?, user)
+
+    // Verify every patched field on the result
+    assert eval_scim_filter(parse_scim_filter("displayName eq \"Barbara Jensen\"")?, patched)
+    assert eval_scim_filter(parse_scim_filter("name.middleName eq \"Jane\"")?, patched)
+    assert eval_scim_filter(parse_scim_filter("name.familyName eq \"Jensen\"")?, patched)
+    assert !eval_scim_filter(parse_scim_filter("name.honorificPrefix pr")?, patched)
+    assert eval_scim_filter(parse_scim_filter("emails[type eq \"work\" and value eq \"barbara.jensen@example.com\"]")?, patched)
+    assert eval_scim_filter(parse_scim_filter("emails[type eq \"other\" and value eq \"bjensen@corp.io\"]")?, patched)
+
+    // Deduplication check on `add` to `emails`: original 2 + 1 new (duplicate home email skipped) = 3
+    let .Some(emails_v) = patched.get_view("emails") else { assert false; return }
+    assert emails_v.len() == 3u64
+
+    // `groups[value eq "g-all"]` removed -> only `g-eng` remains
+    let .Some(groups_v) = patched.get_view("groups") else { assert false; return }
+    assert groups_v.len() == 1u64
+    assert eval_scim_filter(parse_scim_filter("groups[value eq \"g-eng\"]")?, patched)
+    assert !eval_scim_filter(parse_scim_filter("groups[value eq \"g-all\"]")?, patched)
+
+    // Enterprise URN extension updated AND costCenter merged without clobbering employeeNumber
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department eq \"Platform Security\"")?,
+        patched,
+    )
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:costCenter eq \"CC-42\"")?,
+        patched,
+    )
+    assert eval_scim_filter(
+        parse_scim_filter("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:employeeNumber eq \"701984\"")?,
+        patched,
+    )
+    assert eval_scim_filter(parse_scim_filter("nickName eq \"Babs\"")?, patched)
+}
+
+test "RFC 7644 §3.5.2 PatchOp error semantics (noTarget, missing path, missing value) & depth guard" {
+    let user: std.json.Value = sample_scim_user_json()?
+
+    // 1. replace with valuePath matching 0 elements MUST fail PatchNoTarget (RFC 7644 §3.5.2.3)
+    let no_match_path: ScimPath = parse_scim_path("emails[type eq \"nonexistent\"].value")?
+    let op_no_target: PatchOperation = PatchOperation.replace(.Some(move no_match_path), .Str { value: "x@y.z" })
+    let r1: Result<std.json.Value, LdapScimError> = try apply_scim_patch_op(user, op_no_target)
+    assert r1 == .Err(.PatchNoTarget)
+
+    // 2. remove without path MUST fail InvalidPatchOp (RFC 7644 §3.5.2.2)
+    let op_rm_no_path: PatchOperation = PatchOperation { op: .Remove, path: .None, value: .None }
+    let r2: Result<std.json.Value, LdapScimError> = try apply_scim_patch_op(user, op_rm_no_path)
+    assert r2 == .Err(.InvalidPatchOp)
+
+    // 3. add without value MUST fail InvalidPatchOp
+    let op_add_no_val: PatchOperation = PatchOperation { op: .Add, path: .Some(parse_scim_path("title")?), value: .None }
+    let r3: Result<std.json.Value, LdapScimError> = try apply_scim_patch_op(user, op_add_no_val)
+    assert r3 == .Err(.InvalidPatchOp)
+
+    // 4. Filter depth guard max_depth = 64
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..65u64 { deep.push_byte('(') }
+    deep.push_str("userName pr")
+    for _ in 0u64..65u64 { deep.push_byte(')') }
+    let deep_str: str = deep.to_str()?
+    let r_deep: Result<ScimFilter, LdapScimError> = try parse_scim_filter(deep_str)
+    assert r_deep == .Err(.MaxDepthExceeded { limit: 64u64 })
+
+    // 5. Malformed SCIM filters rejected
+    let bads: Vec<str> = [
+        "",
+        "userName",
+        "userName xx \"foo\"",
+        "userName eq",
+        "userName eq \"unterminated",
+        "(userName pr",
+        "userName pr)",
+        "emails[nested[a eq 1]]",
+        "a.b.c eq 1",
+        "userName eq True",
+    ]
+    for i in 0u64..bads.len() {
+        let r: Result<ScimFilter, LdapScimError> = try parse_scim_filter(bads[i])
+        assert r.is_err()
+    }
+}
+
+test "RFC 7644 §3.4.2.2 & §3.5.2 edge cases: bool false pr, numeric equality, valuePath sub-remove, pathless replace" {
+    let doc: std.json.Value = std.json.Value.parse("""
+    {
+      "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+      "userName": "alice",
+      "active": false,
+      "age": 34,
+      "emptyArr": [],
+      "emptyObj": {},
+      "name": { "givenName": "Alice", "familyName": "Smith" },
+      "emails": [
+        { "type": "work", "value": "alice@work.io", "primary": true },
+        { "type": "home", "value": "alice@home.io", "primary": false }
+      ],
+      "tags": ["alpha", "beta", "gamma"]
+    }
+    """)?
+
+    // `false` IS present; empty array and empty object are NOT present; 34 == 34.0
+    assert eval_scim_filter(parse_scim_filter("active pr")?, doc)
+    assert eval_scim_filter(parse_scim_filter("active eq false")?, doc)
+    assert !eval_scim_filter(parse_scim_filter("emptyArr pr")?, doc)
+    assert !eval_scim_filter(parse_scim_filter("emptyObj pr")?, doc)
+    assert eval_scim_filter(parse_scim_filter("age eq 34.0")?, doc)
+
+    // Path round-trip formatting
+    let p_vp: ScimPath = parse_scim_path("emails[type eq \"work\"].primary")?
+    assert p_vp.to_str() == "emails[type eq \"work\"].primary"
+    assert parse_scim_path(p_vp.to_str())? == p_vp
+
+    // 1. Remove sub-attribute inside matched array element (`emails[type eq "work"].primary`)
+    let ops: Vec<PatchOperation> = [
+        PatchOperation.remove(move p_vp),
+        // 2. Remove specific scalar value from array `tags`
+        PatchOperation {
+            op: .Remove,
+            path: .Some(parse_scim_path("tags")?),
+            value: .Some(.Str { value: "beta" }),
+        },
+        // 3. Pathless replace merges complex attribute `name` preserving untouched `familyName`
+        PatchOperation.replace(.None, std.json.Value.parse("{\"active\": true, \"name\": {\"givenName\": \"Alicia\"}}")?),
+    ]
+    let out: std.json.Value = apply_scim_patch(doc, ops.view_of())?
+
+    assert eval_scim_filter(parse_scim_filter("active eq true")?, out)
+    assert eval_scim_filter(parse_scim_filter("name.givenName eq \"Alicia\"")?, out)
+    assert eval_scim_filter(parse_scim_filter("name.familyName eq \"Smith\"")?, out)
+    assert !eval_scim_filter(parse_scim_filter("emails[type eq \"work\" and primary pr]")?, out)
+    assert eval_scim_filter(parse_scim_filter("emails[type eq \"home\" and primary eq false]")?, out)
+    assert eval_scim_filter(parse_scim_filter("tags eq \"alpha\" and tags eq \"gamma\" and tags ne \"beta\"")?, out)
+}

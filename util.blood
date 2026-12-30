@@ -1,0 +1,294 @@
+/// Pure ASCII, UTF-8, hex, OID, and case-folding utility helpers shared across
+/// RFC 4514 (DN), RFC 4515 (LDAP Filter), RFC 2849 (LDIF), and RFC 7644 (SCIM 2.0).
+namespace ldap_scim
+
+/// Default maximum nesting depth for recursive LDAP and SCIM filter ASTs.
+pub const DEFAULT_MAX_DEPTH: u64 = 64u64
+
+@inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_ascii_keychar(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-'
+}
+
+@inline
+priv fn is_scim_namechar(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '_'
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn hex_nibble_raw(b: u8) -> u8 {
+    std.enc.HEX_VALUES[b.to_u64()]
+}
+
+@inline
+priv fn is_hex_byte(b: u8) -> bool {
+    std.enc.HEX_VALUES[b.to_u64()] < 16u8
+}
+
+/// Pushes a single byte formatted as two lowercase hex digits to `out`.
+@inline
+priv fn push_hex_lower_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+}
+
+/// Pushes a single byte formatted as two uppercase hex digits to `out`.
+@inline
+priv fn push_hex_upper_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+    out.push_byte(std.enc.hex_digit_upper((b & 15u8).to_u64()))
+}
+
+/// Converts ASCII uppercase letters in `s` to lowercase, preserving all other bytes.
+priv fn ascii_to_lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Case-insensitive ASCII equality on two byte slices (zero heap allocation).
+priv fn bytes_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII lexicographical ordering on two byte slices (zero heap allocation).
+priv fn bytes_cmp_ascii_ci(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0u64..n {
+        let ca: u8 = ascii_lower_byte(a[i])
+        let cb: u8 = ascii_lower_byte(b[i])
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+/// Case-sensitive lexicographical ordering on two byte slices (zero heap allocation).
+priv fn bytes_cmp_exact(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0u64..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less }
+    else if a.len() > b.len() { .Greater }
+    else { .Equal }
+}
+
+/// Case-insensitive ASCII equality on two strings (zero heap allocation).
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    bytes_eq_ascii_ci(a, b)
+}
+
+/// Case-insensitive ASCII prefix test on byte slices (zero heap allocation).
+priv fn bytes_starts_with_ascii_ci(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() > haystack.len() { return false }
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(haystack[i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive ASCII suffix test on byte slices (zero heap allocation).
+priv fn bytes_ends_with_ascii_ci(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() > haystack.len() { return false }
+    let off: u64 = haystack.len() - needle.len()
+    for i in 0u64..needle.len() {
+        if ascii_lower_byte(haystack[off + i]) != ascii_lower_byte(needle[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Finds the first offset `>= start` where `needle` occurs in `haystack` (ASCII case-insensitive).
+/// Returns `.Some(pos)` or `.None`. Zero heap allocation.
+priv fn bytes_find_from_ascii_ci(haystack: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return if start <= haystack.len() { .Some(start) } else { .None }
+    }
+    if start > haystack.len() || needle.len() > haystack.len() - start {
+        return .None
+    }
+    let last: u64 = haystack.len() - needle.len()
+    let pos: u64 = start
+    while pos <= last {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if ascii_lower_byte(haystack[pos + j]) != ascii_lower_byte(needle[j]) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok { return .Some(pos) }
+        pos += 1u64
+    }
+    .None
+}
+
+/// Validates an RFC 4512 `numericoid` (`number 1*( DOT number )`, no leading zero on multi-digit arcs)
+/// within `bytes[start..end]`. Zero heap allocation.
+priv fn is_valid_numeric_oid_slice(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let i: u64 = start
+    let dots: u64 = 0u64
+    while i < end {
+        let seg_start: u64 = i
+        if !is_ascii_digit(bytes[i]) { return false }
+        if bytes[i] == '0' {
+            i += 1u64
+            if i < end && bytes[i] != '.' { return false }
+        } else {
+            while i < end && is_ascii_digit(bytes[i]) {
+                i += 1u64
+            }
+        }
+        if i == seg_start { return false }
+        if i < end {
+            if bytes[i] != '.' { return false }
+            dots += 1u64
+            i += 1u64
+            if i == end { return false }
+        }
+    }
+    dots >= 1u64
+}
+
+/// Validates an RFC 4512 `descr` (`ALPHA *( ALPHA / DIGIT / HYPHEN )`) within `bytes[start..end]`.
+/// Zero heap allocation.
+priv fn is_valid_descr_slice(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if !is_ascii_alpha(bytes[start]) { return false }
+    let i: u64 = start + 1u64
+    while i < end {
+        if !is_ascii_keychar(bytes[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates an RFC 4512 `oid` (`descr / numericoid`) within `bytes[start..end]`.
+/// Zero heap allocation.
+priv fn is_valid_oid_slice(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if is_ascii_alpha(bytes[start]) {
+        is_valid_descr_slice(bytes, start, end)
+    } else if is_ascii_digit(bytes[start]) {
+        is_valid_numeric_oid_slice(bytes, start, end)
+    } else {
+        false
+    }
+}
+
+/// Validates an RFC 4512 `attributedescription` (`oid *( ";" 1*keychar )`) within `bytes[start..end]`.
+/// Zero heap allocation.
+priv fn is_valid_attr_description_slice(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    // Locate first `;` (options delimiter)
+    let semi: u64 = start
+    while semi < end && bytes[semi] != ';' {
+        semi += 1u64
+    }
+    if !is_valid_oid_slice(bytes, start, semi) {
+        return false
+    }
+    let i: u64 = semi
+    while i < end {
+        // bytes[i] == ';'
+        i += 1u64
+        let opt_start: u64 = i
+        while i < end && bytes[i] != ';' {
+            if !is_ascii_keychar(bytes[i]) { return false }
+            i += 1u64
+        }
+        if i == opt_start { return false }
+    }
+    true
+}
+
+/// Validates that `bytes[pos..]` begins with a valid multi-byte UTF-8 sequence (`>= 0x80`),
+/// returning its length (`2`, `3`, or `4`) or `0` if invalid/truncated. Zero heap allocation.
+priv fn utf8_multibyte_len(bytes: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end { return 0u64 }
+    let b0: u8 = bytes[pos]
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if pos + 2u64 > end { return 0u64 }
+        let b1: u8 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 { return 0u64 }
+        2u64
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if pos + 3u64 > end { return 0u64 }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return 0u64 }
+        if b0 == 0xE0u8 && b1 < 0xA0u8 { return 0u64 }
+        if b0 == 0xEDu8 && b1 >= 0xA0u8 { return 0u64 }
+        3u64
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if pos + 4u64 > end { return 0u64 }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return 0u64 }
+        if b0 == 0xF0u8 && b1 < 0x90u8 { return 0u64 }
+        if b0 == 0xF4u8 && b1 >= 0x90u8 { return 0u64 }
+        4u64
+    } else {
+        0u64
+    }
+}
+
+/// Copies a valid UTF-8 byte slice `bytes[start..end]` into an owned `str`.
+priv fn slice_to_str(bytes: [u8], start: u64, end: u64) -> str fails { LdapScimError } {
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { at } => fail LdapScimError.InvalidUtf8 { at: start + at },
+    }
+}
+
+/// Copies a byte slice `bytes[start..end]` into an owned `Vec<u8>`.
+priv fn slice_to_vec(bytes: [u8], start: u64, end: u64) -> Vec<u8> {
+    let n: u64 = end - start
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in start..end {
+        out.push(bytes[i])
+    }
+    out
+}
+
+/// Converts a `str` into an owned `Vec<u8>`.
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let bs: [u8] = s
+    slice_to_vec(bs, 0u64, bs.len())
+}

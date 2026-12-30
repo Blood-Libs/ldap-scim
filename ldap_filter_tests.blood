@@ -1,0 +1,257 @@
+/// Unit tests for RFC 4515 LDAP Search Filters (`ldap_filter.blood`).
+namespace ldap_scim
+
+test "RFC 4515 §4 all 17 official search filter examples" {
+    // 1. (cn=Babs Jensen)
+    let f1: LdapFilter = parse_ldap_filter("(cn=Babs Jensen)")?
+    assert f1 == .Eq { attr: "cn", value: str_to_vec_u8("Babs Jensen") }
+    assert f1.to_str() == "(cn=Babs Jensen)"
+
+    // 2. (!(cn=Tim Howes))
+    let f2: LdapFilter = parse_ldap_filter("(!(cn=Tim Howes))")?
+    assert f2 == .Not(Box.new(.Eq { attr: "cn", value: str_to_vec_u8("Tim Howes") }))
+    assert f2.to_str() == "(!(cn=Tim Howes))"
+
+    // 3. (&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))
+    let f3: LdapFilter = parse_ldap_filter("(&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))")?
+    assert f3.to_str() == "(&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))"
+    assert parse_ldap_filter(f3.to_str())? == f3
+
+    // 4. (o=univ*of*mich*)
+    let f4: LdapFilter = parse_ldap_filter("(o=univ*of*mich*)")?
+    assert f4 == .Substring {
+        attr: "o",
+        initial: .Some(str_to_vec_u8("univ")),
+        any: [str_to_vec_u8("of"), str_to_vec_u8("mich")],
+        final: .None,
+    }
+    assert f4.to_str() == "(o=univ*of*mich*)"
+
+    // 5. (seeAlso=)
+    let f5: LdapFilter = parse_ldap_filter("(seeAlso=)")?
+    assert f5 == .Eq { attr: "seeAlso", value: Vec.new<u8>() }
+    assert f5.to_str() == "(seeAlso=)"
+
+    // 6. (cn:caseExactMatch:=Fred Flintstone)
+    let f6: LdapFilter = parse_ldap_filter("(cn:caseExactMatch:=Fred Flintstone)")?
+    assert f6 == .Extensible {
+        attr: .Some("cn"),
+        matching_rule: .Some("caseExactMatch"),
+        dn_attrs: false,
+        value: str_to_vec_u8("Fred Flintstone"),
+    }
+    assert f6.to_str() == "(cn:caseExactMatch:=Fred Flintstone)"
+
+    // 7. (cn:=Betty Rubble)
+    let f7: LdapFilter = parse_ldap_filter("(cn:=Betty Rubble)")?
+    assert f7 == .Extensible {
+        attr: .Some("cn"),
+        matching_rule: .None,
+        dn_attrs: false,
+        value: str_to_vec_u8("Betty Rubble"),
+    }
+
+    // 8. (sn:dn:2.4.6.8.10:=Barney Rubble)
+    let f8: LdapFilter = parse_ldap_filter("(sn:dn:2.4.6.8.10:=Barney Rubble)")?
+    assert f8 == .Extensible {
+        attr: .Some("sn"),
+        matching_rule: .Some("2.4.6.8.10"),
+        dn_attrs: true,
+        value: str_to_vec_u8("Barney Rubble"),
+    }
+    assert f8.to_str() == "(sn:dn:2.4.6.8.10:=Barney Rubble)"
+
+    // 9. (o:dn:=Ace Industry)
+    let f9: LdapFilter = parse_ldap_filter("(o:dn:=Ace Industry)")?
+    assert f9 == .Extensible {
+        attr: .Some("o"),
+        matching_rule: .None,
+        dn_attrs: true,
+        value: str_to_vec_u8("Ace Industry"),
+    }
+
+    // 10. (:1.2.3:=Wilma Flintstone)
+    let f10: LdapFilter = parse_ldap_filter("(:1.2.3:=Wilma Flintstone)")?
+    assert f10 == .Extensible {
+        attr: .None,
+        matching_rule: .Some("1.2.3"),
+        dn_attrs: false,
+        value: str_to_vec_u8("Wilma Flintstone"),
+    }
+    assert f10.to_str() == "(:1.2.3:=Wilma Flintstone)"
+
+    // 11. (:DN:2.4.6.8.10:=Dino) — uppercase :DN:
+    let f11: LdapFilter = parse_ldap_filter("(:DN:2.4.6.8.10:=Dino)")?
+    assert f11 == .Extensible {
+        attr: .None,
+        matching_rule: .Some("2.4.6.8.10"),
+        dn_attrs: true,
+        value: str_to_vec_u8("Dino"),
+    }
+    assert f11.to_str() == "(:dn:2.4.6.8.10:=Dino)"
+
+    // 12. (o=Parens R Us \28for all your parenthetical needs\29)
+    let f12: LdapFilter = parse_ldap_filter("(o=Parens R Us \\28for all your parenthetical needs\\29)")?
+    assert f12 == .Eq { attr: "o", value: str_to_vec_u8("Parens R Us (for all your parenthetical needs)") }
+    assert f12.to_str() == "(o=Parens R Us \\28for all your parenthetical needs\\29)"
+
+    // 13. (cn=*\2A*)
+    let f13: LdapFilter = parse_ldap_filter("(cn=*\\2A*)")?
+    assert f13 == .Substring {
+        attr: "cn",
+        initial: .None,
+        any: [str_to_vec_u8("*")],
+        final: .None,
+    }
+    assert f13.to_str() == "(cn=*\\2a*)"
+
+    // 14. (filename=C:\5cMyFile)
+    let f14: LdapFilter = parse_ldap_filter("(filename=C:\\5cMyFile)")?
+    assert f14 == .Eq { attr: "filename", value: str_to_vec_u8("C:\\MyFile") }
+    assert f14.to_str() == "(filename=C:\\5cMyFile)"
+
+    // 15. (bin=\00\00\00\04)
+    let f15: LdapFilter = parse_ldap_filter("(bin=\\00\\00\\00\\04)")?
+    assert f15 == .Eq { attr: "bin", value: [0x00u8, 0x00u8, 0x00u8, 0x04u8] }
+    assert f15.to_str() == "(bin=\\00\\00\\00\\04)"
+
+    // 16. (sn=Lu\c4\8di\c4\87)
+    let f16: LdapFilter = parse_ldap_filter("(sn=Lu\\c4\\8di\\c4\\87)")?
+    assert f16 == .Eq { attr: "sn", value: str_to_vec_u8("Lučić") }
+    assert parse_ldap_filter(f16.to_str())? == f16
+
+    // 17. (1.3.6.1.4.1.1466.0=\04\02\48\69)
+    let f17: LdapFilter = parse_ldap_filter("(1.3.6.1.4.1.1466.0=\\04\\02\\48\\69)")?
+    assert f17 == .Eq { attr: "1.3.6.1.4.1.1466.0", value: [0x04u8, 0x02u8, 0x48u8, 0x69u8] }
+    assert parse_ldap_filter(f17.to_str())? == f17
+}
+
+test "RFC 4515 presence, ordering, approx, options, and max_depth = 64 guard" {
+    assert parse_ldap_filter("(mail=*)")? == .Present("mail")
+    assert parse_ldap_filter("(age>=21)")? == .Gte { attr: "age", value: str_to_vec_u8("21") }
+    assert parse_ldap_filter("(age<=65)")? == .Lte { attr: "age", value: str_to_vec_u8("65") }
+    assert parse_ldap_filter("(cn~=Babs Jensen)")? == .Approx { attr: "cn", value: str_to_vec_u8("Babs Jensen") }
+    assert parse_ldap_filter("(cn;lang-de;lang-en=Hans)")? == .Eq { attr: "cn;lang-de;lang-en", value: str_to_vec_u8("Hans") }
+
+    // Exactly 64 nested NOTs succeed; 65 fail with MaxDepthExceeded { limit: 64 }
+    let ok64: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..64u64 { ok64.push_str("(!") }
+    ok64.push_str("(cn=ok)")
+    for _ in 0u64..64u64 { ok64.push_byte(')') }
+    let ok64_str: str = ok64.to_str()?
+    let _ = parse_ldap_filter(ok64_str)?
+
+    let bad65: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..65u64 { bad65.push_str("(!") }
+    bad65.push_str("(cn=too_deep)")
+    for _ in 0u64..65u64 { bad65.push_byte(')') }
+    let bad65_str: str = bad65.to_str()?
+    let err65: Result<LdapFilter, LdapScimError> = try parse_ldap_filter(bad65_str)
+    assert err65 == .Err(.MaxDepthExceeded { limit: 64u64 })
+}
+
+test "security: escape_filter_value prevents LDAP filter injection" {
+    let payloads: Vec<str> = [
+        "*)(uid=*))(|(uid=*",
+        "admin)(|(password=*",
+        "a*b(c)d\\e\0f",
+        "\\2a",
+        "normal_user",
+        "",
+    ]
+    let victim: LdapEntry = LdapEntry.new()
+    victim.add_str("uid", "admin")
+    victim.add_str("active", "true")
+
+    for i in 0u64..payloads.len() {
+        let p: view str = payloads[i]
+        let esc: str = escape_filter_value(p)
+        let query: str = "(&(uid=${esc})(active=true))"
+        let f: LdapFilter = parse_ldap_filter(query)?
+        // AST MUST remain strictly And([Eq("uid", p), Eq("active", "true")])
+        match f {
+            .And(subs) => {
+                assert subs.len() == 2u64
+                assert subs[0u64] == .Eq { attr: "uid", value: str_to_vec_u8(p.to_owned()) }
+                assert subs[1u64] == .Eq { attr: "active", value: str_to_vec_u8("true") }
+            },
+            _ => assert false,
+        }
+        // None of the injection payloads match "admin"!
+        assert !eval_ldap_filter(f, victim)
+    }
+}
+
+test "RFC 4515 deterministic evaluator on LdapEntry" {
+    let dn: Dn = parse_dn("uid=bjensen,ou=Engineering,dc=example,dc=com")?
+    let e: LdapEntry = LdapEntry.with_dn(move dn)
+    e.add_str("objectClass", "top")
+    e.add_str("objectClass", "Person")
+    e.add_str("cn", "Babs Jensen")
+    e.add_str("cn", "Barbara   Jensen")
+    e.add_str("sn", "Jensen")
+    e.add_str("o", "University of Michigan")
+    e.add_str("mail", "bjensen@example.com")
+    e.add_str("createTimestamp", "20250115120000Z")
+    e.add_str("code", "abc")
+
+    // Case-insensitive Eq, Present, Not, And, Or
+    assert eval_ldap_filter(parse_ldap_filter("(CN=babs jensen)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(objectclass=person)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(mail=*)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(telephoneNumber=*)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(&(objectClass=person)(|(sn=Smith)(cn=Babs J*)))")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(!(cn=Tim Howes))")?, e)
+
+    // Substring wildcards (including non-overlapping check!)
+    assert eval_ldap_filter(parse_ldap_filter("(o=univ*of*mich*)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(mail=*@EXAMPLE.COM)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(o=univ*michigan)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(o=mich*univ)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(code=ab*bc)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(code=a*c)")?, e)
+
+    // Approx (whitespace-normalized case-insensitive) & Ordering (>= / <=)
+    assert eval_ldap_filter(parse_ldap_filter("(cn~=barbara jensen)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(createTimestamp>=20250101000000Z)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(createTimestamp<=20251231235959Z)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(createTimestamp>=20260101000000Z)")?, e)
+
+    // Extensible match: caseExactMatch, :dn:, and attr-less wildcard
+    assert eval_ldap_filter(parse_ldap_filter("(cn:caseExactMatch:=Babs Jensen)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(cn:caseExactMatch:=babs jensen)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(ou:dn:=engineering)")?, e)
+    assert !eval_ldap_filter(parse_ldap_filter("(ou:=engineering)")?, e)
+    assert eval_ldap_filter(parse_ldap_filter("(:dn:2.5.13.2:=example)")?, e)
+}
+
+test "RFC 4515 rejects malformed search filters" {
+    let bads: Vec<str> = [
+        "",
+        "cn=Alice",
+        "(cn=Alice",
+        "(cn=Alice))",
+        "(cn=Alice)(sn=Bob)",
+        "(&)",
+        "(|)",
+        "(!)",
+        "(!(cn=a)(sn=b))",
+        "(cn=a**b)",
+        "(cn>=a*b)",
+        "(cn<=a*b)",
+        "(cn~=a*b)",
+        "(cn:=a*b)",
+        "(:=Alice)",
+        "(:dn:=Alice)",
+        "(cn=bad\\2)",
+        "(cn=bad\\zz)",
+        "(cn=unescaped(paren)",
+        "(123=bad_oid)",
+        "(cn;bad!=val)",
+        "(cn=has\0nul)",
+    ]
+    for i in 0u64..bads.len() {
+        let res: Result<LdapFilter, LdapScimError> = try parse_ldap_filter(bads[i])
+        assert res.is_err()
+    }
+}

@@ -1,0 +1,371 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `is_valid_dn` / `is_valid_dn_bytes`,
+/// plus `std.Tape` property tests (lossless round-trips for DN, LDAP Filter, LDIF, and SCIM 2.0 Filter,
+/// anti-injection invariants, validator/parser parity, and trap-free arbitrary byte fuzzing across
+/// all 4 parsers).
+namespace ldap_scim
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_valid_dn_happy() -> bool {
+    let v0: bool = is_valid_dn("")
+    let v1: bool = is_valid_dn("UID=jsmith,DC=example,DC=net")
+    let v2: bool = is_valid_dn("OU=Sales+CN=J.  Smith,DC=example,DC=net")
+    let v3: bool = is_valid_dn("CN=James \\\"Jim\\\" Smith\\, III,DC=example,DC=net")
+    let v4: bool = is_valid_dn("CN=Before\\0dAfter,DC=example,DC=net")
+    let v5: bool = is_valid_dn("1.3.6.1.4.1.1466.0=#04024869,O=Test,C=GB")
+    let v6: bool = is_valid_dn("CN=Lu\\C4\\8Di\\C4\\87")
+    let v7: bool = is_valid_dn("cn=\\ leading\\ ,ou=\\#hash#mid,dc=example")
+    let v8: bool = is_valid_dn("cn=Lučić,ou=営業部,dc=example")
+    let v9: bool = is_valid_dn("cn=,dc=empty")
+    v0 && v1 && v2 && v3 && v4 && v5 && v6 && v7 && v8 && v9
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_is_valid_dn_rejects() -> bool {
+    let b0: bool = !is_valid_dn("cn=Alice,")
+    let b1: bool = !is_valid_dn("cn=Alice+")
+    let b2: bool = !is_valid_dn("cn= leading")
+    let b3: bool = !is_valid_dn("cn=trailing ")
+    let b4: bool = !is_valid_dn("cn=bad\\escape")
+    let b5: bool = !is_valid_dn("cn=#040")
+    let b6: bool = !is_valid_dn("01.2=bad_oid")
+    let b7: bool = !is_valid_dn("cn=quote\"bad")
+    let b8: bool = !is_valid_dn("missing_equals")
+    let bad_utf8: [u8; 5] = ['c', 'n', '=', 0xFFu8, 0xFEu8]
+    let b9: bool = !is_valid_dn_bytes(bad_utf8)
+    b0 && b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9
+}
+
+test "budget: is_valid_dn executes with 0 heap allocations on valid and invalid paths" {
+    assert zero_alloc_is_valid_dn_happy()
+    assert zero_alloc_is_valid_dn_rejects()
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_ascii_str(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_attr_type(mut t: std.Tape) -> str {
+    if t.pick(4u64) == 0u64 {
+        // Numeric OID: 1.2.N or 2.5.4.N
+        let a: u64 = t.pick(3u64)
+        let b: u64 = t.pick(40u64)
+        let c: u64 = t.pick(100u64)
+        "${a}.${b}.${c}"
+    } else {
+        let first: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let rest: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_byte(first[t.pick(first.len())])
+        let extra: u64 = t.pick(6u64)
+        for _ in 0u64..extra {
+            out.push_byte(rest[t.pick(rest.len())])
+        }
+        out.to_str() ?? "cn"
+    }
+}
+
+priv fn draw_tricky_utf8(mut t: std.Tape, max_len: u64) -> str {
+    let pool: [u8] = "abcABC0123 _-#,+=;<>\"\\*()':/.\r\n\t"
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let mode: u64 = t.pick(20u64)
+        if mode == 0u64 {
+            out.push_byte(0x00u8)
+        } else if mode == 1u64 {
+            // Valid UTF-8 multi-byte character `č` (0xC4 0x8D)
+            out.push_byte(0xC4u8)
+            out.push_byte(0x8Du8)
+        } else {
+            out.push_byte(pool[t.pick(pool.len())])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_dn(mut t: std.Tape) -> Dn {
+    let rdn_count: u64 = t.pick(5u64)
+    let rdns: Vec<Rdn> = Vec.with_capacity<Rdn>(rdn_count)
+    for _ in 0u64..rdn_count {
+        let ava_count: u64 = 1u64 + t.pick(3u64)
+        let avas: Vec<Ava> = Vec.with_capacity<Ava>(ava_count)
+        for _ in 0u64..ava_count {
+            let at: str = draw_attr_type(mut t)
+            let kind: u64 = t.pick(6u64)
+            if kind == 0u64 {
+                let hlen: u64 = 1u64 + t.pick(6u64)
+                let hbytes: Vec<u8> = Vec.with_capacity<u8>(hlen)
+                for _ in 0u64..hlen {
+                    hbytes.push(t.pick(256u64).to_u8())
+                }
+                avas.push(Ava.from_hex(at, move hbytes))
+            } else if kind == 1u64 {
+                let b: Vec<u8> = draw_raw_bytes(mut t, 8u64)
+                avas.push(Ava.from_bytes(at, move b))
+            } else {
+                let s: str = draw_tricky_utf8(mut t, 14u64)
+                avas.push(Ava.new(at, s))
+            }
+        }
+        rdns.push(Rdn.new(move avas))
+    }
+    Dn.new(move rdns)
+}
+
+priv fn draw_ldap_filter(mut t: std.Tape, depth: u64) -> LdapFilter {
+    let kind: u64 = if depth >= 3u64 { 3u64 + t.pick(7u64) } else { t.pick(10u64) }
+    match kind {
+        0u64 => {
+            let count: u64 = 1u64 + t.pick(3u64)
+            let subs: Vec<LdapFilter> = Vec.with_capacity<LdapFilter>(count)
+            for _ in 0u64..count { subs.push(draw_ldap_filter(mut t, depth + 1u64)) }
+            .And(move subs)
+        },
+        1u64 => {
+            let count: u64 = 1u64 + t.pick(3u64)
+            let subs: Vec<LdapFilter> = Vec.with_capacity<LdapFilter>(count)
+            for _ in 0u64..count { subs.push(draw_ldap_filter(mut t, depth + 1u64)) }
+            .Or(move subs)
+        },
+        2u64 => .Not(Box.new(draw_ldap_filter(mut t, depth + 1u64))),
+        3u64 => .Present(draw_attr_type(mut t)),
+        4u64 => .Eq { attr: draw_attr_type(mut t), value: draw_raw_bytes(mut t, 10u64) },
+        5u64 => .Approx { attr: draw_attr_type(mut t), value: draw_raw_bytes(mut t, 10u64) },
+        6u64 => .Gte { attr: draw_attr_type(mut t), value: draw_raw_bytes(mut t, 10u64) },
+        7u64 => .Lte { attr: draw_attr_type(mut t), value: draw_raw_bytes(mut t, 10u64) },
+        8u64 => {
+            let attr: str = draw_attr_type(mut t)
+            let has_init: bool = t.pick(2u64) == 1u64
+            let has_fin: bool = t.pick(2u64) == 1u64
+            let any_cnt: u64 = t.pick(3u64)
+            let initial: Option<Vec<u8>> = if has_init {
+                let v: Vec<u8> = draw_raw_bytes(mut t, 5u64)
+                if v.len() == 0u64 { v.push('a') }
+                .Some(move v)
+            } else { .None }
+            let any: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+            for _ in 0u64..any_cnt {
+                let v: Vec<u8> = draw_raw_bytes(mut t, 5u64)
+                if v.len() == 0u64 { v.push('b') }
+                any.push(move v)
+            }
+            let final_part: Option<Vec<u8>> = if has_fin || (!has_init && any_cnt == 0u64) {
+                let v: Vec<u8> = draw_raw_bytes(mut t, 5u64)
+                if v.len() == 0u64 { v.push('z') }
+                .Some(move v)
+            } else { .None }
+            .Substring { attr, initial, any, final: final_part }
+        },
+        _ => {
+            let mode: u64 = t.pick(3u64)
+            let attr: Option<str> = if mode == 0u64 { .None } else { .Some(draw_attr_type(mut t)) }
+            let matching_rule: Option<str> = if mode == 1u64 { .None } else { .Some(draw_attr_type(mut t)) }
+            let dn_attrs: bool = t.pick(2u64) == 1u64
+            .Extensible { attr, matching_rule, dn_attrs, value: draw_raw_bytes(mut t, 8u64) }
+        },
+    }
+}
+
+priv fn draw_scim_attr_path(mut t: std.Tape, allow_urn: bool) -> ScimAttrPath {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyz"
+    let schema_uri: Option<str> = if allow_urn && t.pick(3u64) == 0u64 {
+        .Some("urn:ietf:params:scim:schemas:extension:enterprise:2.0:User")
+    } else {
+        .None
+    }
+    let attr_name: str = draw_ascii_str(mut t, alpha, 2u64, 6u64)
+    let sub_attr: Option<str> = if t.pick(3u64) == 0u64 {
+        .Some(draw_ascii_str(mut t, alpha, 2u64, 5u64))
+    } else {
+        .None
+    }
+    ScimAttrPath { schema_uri, attr_name, sub_attr }
+}
+
+priv fn draw_scim_filter(mut t: std.Tape, depth: u64, in_vp: bool) -> ScimFilter {
+    let max_kind: u64 = if in_vp { 5u64 } else { 6u64 }
+    let kind: u64 = if depth >= 3u64 {
+        3u64 + t.pick(max_kind - 3u64)
+    } else {
+        t.pick(max_kind)
+    }
+    match kind {
+        0u64 => .And {
+            left: Box.new(draw_scim_filter(mut t, depth + 1u64, in_vp)),
+            right: Box.new(draw_scim_filter(mut t, depth + 1u64, in_vp)),
+        },
+        1u64 => .Or {
+            left: Box.new(draw_scim_filter(mut t, depth + 1u64, in_vp)),
+            right: Box.new(draw_scim_filter(mut t, depth + 1u64, in_vp)),
+        },
+        2u64 => .Not(Box.new(draw_scim_filter(mut t, depth + 1u64, in_vp))),
+        3u64 => .Present(draw_scim_attr_path(mut t, !in_vp)),
+        4u64 => {
+            let op: ScimCompareOp = match t.pick(9u64) {
+                0u64 => .Eq,
+                1u64 => .Ne,
+                2u64 => .Co,
+                3u64 => .Sw,
+                4u64 => .Ew,
+                5u64 => .Gt,
+                6u64 => .Ge,
+                7u64 => .Lt,
+                _ => .Le,
+            }
+            let val: ScimValue = match t.pick(4u64) {
+                0u64 => .Null,
+                1u64 => .Bool(t.pick(2u64) == 1u64),
+                2u64 => ScimValue.from_i64(t.pick(200u64).to_i64() - 100i64),
+                _ => .Str(draw_tricky_utf8(mut t, 12u64)),
+            }
+            .Compare { path: draw_scim_attr_path(mut t, !in_vp), op, value: move val }
+        },
+        _ => .ValuePath {
+            attr_path: draw_scim_attr_path(mut t, true),
+            sub_filter: Box.new(draw_scim_filter(mut t, depth + 1u64, true)),
+        },
+    }
+}
+
+// --- Property & Fuzz Tests (`(seed: u64, mut t: std.Tape)`) ---
+
+test "property: RFC 4514 DN lossless round-trip, validator parity, and anti-injection" (_seed: u64, mut t: std.Tape) {
+    let dn: Dn = draw_dn(mut t)
+    let encoded: str = dn.to_str()
+    assert is_valid_dn(encoded)
+    let reparsed: Dn = parse_dn(encoded)?
+    assert reparsed == dn
+    assert reparsed.equals_canonical(dn)
+
+    // Anti-injection property: arbitrary tricky UTF-8 wrapped with escape_dn_value
+    let raw: str = draw_tricky_utf8(mut t, 20u64)
+    let esc: str = escape_dn_value(raw)
+    let wrapped: str = "cn=${esc},dc=test"
+    assert is_valid_dn(wrapped)
+    let parsed_w: Dn = parse_dn(wrapped)?
+    assert parsed_w.len() == 2u64
+    assert parsed_w.rdns[0u64].avas.len() == 1u64
+    assert parsed_w.rdns[0u64].avas[0u64].value == .Str(raw)
+}
+
+test "property: RFC 4515 LDAP Filter lossless round-trip and anti-injection" (_seed: u64, mut t: std.Tape) {
+    let f: LdapFilter = draw_ldap_filter(mut t, 0u64)
+    let encoded: str = f.to_str()
+    let reparsed: LdapFilter = parse_ldap_filter(encoded)?
+    assert reparsed == f
+
+    // Anti-injection property: arbitrary string escaped with escape_filter_value stays single Eq
+    let raw: str = draw_tricky_utf8(mut t, 20u64)
+    let esc: str = escape_filter_value(raw)
+    let wrapped: str = "(uid=${esc})"
+    let parsed_w: LdapFilter = parse_ldap_filter(wrapped)?
+    assert parsed_w == .Eq { attr: "uid", value: str_to_vec_u8(raw) }
+}
+
+test "property: RFC 2849 LDIF lossless round-trip and 76-column invariant" (_seed: u64, mut t: std.Tape) {
+    let doc: LdifDocument = LdifDocument.with_version(1u64)
+    let rec_cnt: u64 = 1u64 + t.pick(3u64)
+    for r in 0u64..rec_cnt {
+        let dn_text: str = "cn=${draw_tricky_utf8(mut t, 16u64)},dc=example,dc=com"
+        if t.pick(2u64) == 0u64 {
+            let entry: LdifEntry = LdifEntry.new(dn_text)
+            let attr_cnt: u64 = 1u64 + t.pick(4u64)
+            for a in 0u64..attr_cnt {
+                let name: str = "attr${r}-${a}"
+                let vkind: u64 = t.pick(3u64)
+                if vkind == 0u64 {
+                    entry.add_text(name, draw_tricky_utf8(mut t, 90u64))
+                } else if vkind == 1u64 {
+                    let raw: Vec<u8> = draw_raw_bytes(mut t, 24u64)
+                    if std.bytes.is_valid_utf8(raw.view_of()) {
+                        entry.add_text(name, std.text.from_utf8(raw) ?? "")
+                    } else {
+                        entry.add_bytes(name, move raw)
+                    }
+                } else {
+                    entry.add_url(name, "https://example.com/item/${r}/${a}")
+                }
+            }
+            doc.records.push(.Content(move entry))
+        } else {
+            let chg: LdifChangeType = match t.pick(3u64) {
+                0u64 => .Delete,
+                1u64 => .ModRdn {
+                    new_rdn: "cn=user${r}",
+                    delete_old_rdn: t.pick(2u64) == 1u64,
+                    new_superior: if t.pick(2u64) == 1u64 { .Some("ou=Moved,dc=example,dc=com") } else { .None },
+                },
+                _ => {
+                    let mods: Vec<LdifModification> = Vec.new<LdifModification>()
+                    let vals: Vec<LdifValue> = [.Text(draw_tricky_utf8(mut t, 40u64))]
+                    mods.push(LdifModification { op: .Replace, attr: "description", values: move vals })
+                    .Modify(move mods)
+                },
+            }
+            doc.records.push(.Change(LdifChangeRecord { dn: dn_text, controls: Vec.new<LdifControl>(), change: move chg }))
+        }
+    }
+
+    let formatted: str = format_ldif(doc)
+    let lines: Vec<str> = formatted.lines()
+    for i in 0u64..lines.len() {
+        assert lines[i].len() <= 76u64
+    }
+    let reparsed: LdifDocument = parse_ldif(formatted)?
+    assert reparsed == doc
+}
+
+test "property: RFC 7644 SCIM 2.0 Filter lossless round-trip" (_seed: u64, mut t: std.Tape) {
+    let f: ScimFilter = draw_scim_filter(mut t, 0u64, false)
+    let encoded: str = f.to_str()
+    let reparsed: ScimFilter = parse_scim_filter(encoded)?
+    assert reparsed == f
+}
+
+test "fuzz: arbitrary raw bytes never trap any of the 4 parsers and preserve DN validator parity" (_seed: u64, mut t: std.Tape) {
+    let raw: Vec<u8> = draw_raw_bytes(mut t, 96u64)
+    let view_raw: [u8] = raw.view_of()
+
+    // 1. RFC 4514 DN parser + exact parity with zero-alloc validator
+    let dn_res: Result<Dn, LdapScimError> = try parse_dn_bytes(view_raw)
+    assert dn_res.is_ok() == is_valid_dn_bytes(view_raw)
+
+    // 2. RFC 4515 LDAP Search Filter parser
+    let _ = try parse_ldap_filter_bytes(view_raw)
+
+    // 3. RFC 2849 LDIF parser
+    let _ = try parse_ldif_bytes(view_raw)
+
+    // 4. RFC 7644 SCIM 2.0 Filter & Path parsers
+    let _ = try parse_scim_filter_bytes(view_raw)
+    let _ = try parse_scim_path_bytes(view_raw)
+
+    // 5. Also fuzz printable ASCII strings biased toward delimiters
+    let bias: [u8] = "()[]=!~<>:*\\#+,;=.: \"'\r\n\t-01239aAdDnNoOrReEqQpPrRuUnN"
+    let s: str = draw_ascii_str(mut t, bias, 0u64, 64u64)
+    let dn_s: Result<Dn, LdapScimError> = try parse_dn(s)
+    assert dn_s.is_ok() == is_valid_dn(s)
+    let _ = try parse_ldap_filter(s)
+    let _ = try parse_ldif(s)
+    let _ = try parse_scim_filter(s)
+    let _ = try parse_scim_path(s)
+    let _ = try parse_scim_patch_request(s)
+}

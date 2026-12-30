@@ -1,0 +1,10 @@
+/// Pure Blood RFC 4514 LDAP Distinguished Names, RFC 4515 LDAP Search Filters,
+/// RFC 2849 LDIF, and RFC 7644 SCIM 2.0 Filter & PatchOp library.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ldap_scim"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

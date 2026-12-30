@@ -1,0 +1,989 @@
+/// RFC 2849 — The LDAP Data Interchange Format (LDIF) Technical Specification.
+///
+/// Implements full LDIF parsing and canonical formatting:
+/// - Line folding/unfolding (CRLF and LF, single-space continuations including comments)
+/// - `#` comment lines and `version: 1` headers
+/// - Content records (`LdifEntry`) with multi-valued attributes and attribute options (`sn;lang-ja`)
+/// - Change records (`LdifChangeRecord`): `add`, `delete`, `modify` (`add`/`delete`/`replace` + `-`),
+///   `modrdn`, `moddn` (`newrdn`, `deleteoldrdn`, optional `newsuperior`), and `control:` extensions
+/// - Base64 values (`attr:: <b64>` and `dn:: <b64>`) and pure URL value metadata (`attr:< <url>`)
+/// - Canonical writer `format_ldif` with automatic 76-column line folding and auto-Base64 encoding
+///   whenever a value or DN contains bytes outside RFC 2849 `SAFE-STRING`.
+namespace ldap_scim
+
+/// Default line-folding column width for `format_ldif` (RFC 2849).
+pub const LDIF_LINE_WIDTH: u64 = 76u64
+
+/// Attribute value in an RFC 2849 LDIF record.
+@derive(Eq, Show)
+pub enum LdifValue {
+    /// UTF-8 text value (from plain `attr: ...` or Base64 `attr:: ...` decoding to valid UTF-8).
+    Text(str),
+    /// Binary byte value (from Base64 `attr:: ...` containing non-UTF-8 bytes, or constructed directly).
+    Bytes(Vec<u8>),
+    /// External URL reference (`attr:< url`, RFC 2849; stored purely as metadata, never fetched).
+    Url(str),
+}
+
+/// Borrows the string when `v` is `LdifValue.Text`, else `.None`.
+pub fn LdifValue.as_str(v: LdifValue) -> Option<view str> {
+    match v {
+        .Text(s) => .Some(s),
+        .Bytes(_) | .Url(_) => .None,
+    }
+}
+
+/// Borrows the raw bytes of `v` (`Text`, `Bytes`, or `Url`).
+pub fn LdifValue.as_bytes(v: LdifValue) -> [u8] from { v } {
+    match v {
+        .Text(s) => s,
+        .Bytes(bs) => bs.view_of(),
+        .Url(u) => u,
+    }
+}
+
+/// True iff `v` is an external URL reference (`attr:< url`).
+pub fn LdifValue.is_url(v: LdifValue) -> bool {
+    v is .Url(_)
+}
+
+/// Named multi-valued attribute in an LDIF content or `changetype: add` record.
+@derive(Eq, Show)
+pub struct LdifAttr {
+    pub name: str,
+    pub values: Vec<LdifValue>,
+}
+
+/// LDIF Content Record (`dn` + ordered multi-valued attributes).
+@derive(Eq, Show)
+pub struct LdifEntry {
+    pub dn: str,
+    pub attrs: Vec<LdifAttr>,
+}
+
+/// Creates an empty `LdifEntry` with Distinguished Name `dn`.
+pub fn LdifEntry.new(dn: str) -> LdifEntry {
+    LdifEntry { dn: dn.clone(), attrs: Vec.new<LdifAttr>() }
+}
+
+/// Appends a `LdifValue` to attribute `name` (grouping case-insensitively with existing attributes).
+pub fn LdifEntry.add_value(mut e: LdifEntry, name: str, move val: LdifValue) {
+    add_attr_value(mut e.attrs, name, move val)
+}
+
+/// Appends a UTF-8 text value to attribute `name`.
+pub fn LdifEntry.add_text(mut e: LdifEntry, name: str, val: str) {
+    add_attr_value(mut e.attrs, name, .Text(val.clone()))
+}
+
+/// Appends a raw binary byte value to attribute `name`.
+pub fn LdifEntry.add_bytes(mut e: LdifEntry, name: str, move val: Vec<u8>) {
+    add_attr_value(mut e.attrs, name, .Bytes(move val))
+}
+
+/// Appends an external URL metadata value (`:<`) to attribute `name`.
+pub fn LdifEntry.add_url(mut e: LdifEntry, name: str, url: str) {
+    add_attr_value(mut e.attrs, name, .Url(url.clone()))
+}
+
+/// Returns clones of all values stored under attribute `name` (ASCII case-insensitive).
+pub fn LdifEntry.get_values(e: LdifEntry, name: str) -> Vec<LdifValue> {
+    let out: Vec<LdifValue> = Vec.new<LdifValue>()
+    for i in 0u64..e.attrs.len() {
+        if str_eq_ascii_ci(e.attrs[i].name, name) {
+            for j in 0u64..e.attrs[i].values.len() {
+                out.push(e.attrs[i].values[j].clone())
+            }
+        }
+    }
+    out
+}
+
+/// Parses `e.dn` as an RFC 4514 `Dn`.
+pub fn LdifEntry.parse_dn(e: LdifEntry) -> Dn fails { LdapScimError } {
+    parse_dn(e.dn)?
+}
+
+/// Converts an `LdifEntry` into an `LdapEntry` suitable for `eval_ldap_filter`.
+/// Parses `e.dn` as an RFC 4514 `Dn` and copies all `Text`/`Bytes` values (`Url` entries are skipped).
+pub fn LdifEntry.to_ldap_entry(e: LdifEntry) -> LdapEntry fails { LdapScimError } {
+    let parsed_dn: Dn = parse_dn(e.dn)?
+    let out: LdapEntry = LdapEntry.with_dn(move parsed_dn)
+    for i in 0u64..e.attrs.len() {
+        let attr: view LdifAttr = e.attrs[i]
+        for j in 0u64..attr.values.len() {
+            match attr.values[j] {
+                .Text(s) => out.add_str(attr.name, s),
+                .Bytes(bs) => out.add_bytes(attr.name, bs.clone()),
+                .Url(_) => {},
+            }
+        }
+    }
+    out
+}
+
+/// RFC 2849 `control:` extension attached to an LDIF change record.
+@derive(Eq, Show)
+pub struct LdifControl {
+    pub oid: str,
+    pub criticality: Option<bool>,
+    pub value: Option<LdifValue>,
+}
+
+/// Modification operation inside `changetype: modify` (RFC 2849).
+@derive(Copy, Eq, Show)
+pub enum LdifModOp {
+    Add,
+    Delete,
+    Replace,
+}
+
+/// Single modification block (`add:` / `delete:` / `replace:` ... `-`) in `changetype: modify`.
+@derive(Eq, Show)
+pub struct LdifModification {
+    pub op: LdifModOp,
+    pub attr: str,
+    pub values: Vec<LdifValue>,
+}
+
+/// Payload of an RFC 2849 `LdifChangeRecord`.
+@derive(Eq, Show)
+pub enum LdifChangeType {
+    /// `changetype: add` with attribute values.
+    Add(Vec<LdifAttr>),
+    /// `changetype: delete`.
+    Delete,
+    /// `changetype: modify` with ordered modification specs.
+    Modify(Vec<LdifModification>),
+    /// `changetype: modrdn` with `newrdn`, `deleteoldrdn`, and optional `newsuperior`.
+    ModRdn {
+        pub new_rdn: str,
+        pub delete_old_rdn: bool,
+        pub new_superior: Option<str>,
+    },
+    /// `changetype: moddn` with `newrdn`, `deleteoldrdn`, and optional `newsuperior`.
+    ModDn {
+        pub new_rdn: str,
+        pub delete_old_rdn: bool,
+        pub new_superior: Option<str>,
+    },
+}
+
+/// LDIF Change Record (`dn`, optional `control:` specs, and `changetype`).
+@derive(Eq, Show)
+pub struct LdifChangeRecord {
+    pub dn: str,
+    pub controls: Vec<LdifControl>,
+    pub change: LdifChangeType,
+}
+
+/// Single record inside an `LdifDocument` (either a content entry or a change record).
+@derive(Eq, Show)
+pub enum LdifRecord {
+    Content(LdifEntry),
+    Change(LdifChangeRecord),
+}
+
+/// Complete RFC 2849 LDIF document.
+@derive(Eq, Show)
+pub struct LdifDocument {
+    pub version: Option<u64>,
+    pub records: Vec<LdifRecord>,
+}
+
+/// Creates an empty `LdifDocument` with no version header.
+pub fn LdifDocument.new() -> LdifDocument {
+    LdifDocument { version: .None, records: Vec.new<LdifRecord>() }
+}
+
+/// Creates an empty `LdifDocument` with explicit `version:` header (typically `1`).
+pub fn LdifDocument.with_version(version: u64) -> LdifDocument {
+    LdifDocument { version: .Some(version), records: Vec.new<LdifRecord>() }
+}
+
+/// Extracts clones of all `LdifEntry` content records in document order.
+pub fn LdifDocument.entries(doc: LdifDocument) -> Vec<LdifEntry> {
+    let out: Vec<LdifEntry> = Vec.new<LdifEntry>()
+    for i in 0u64..doc.records.len() {
+        if doc.records[i] is .Content(e) {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Extracts clones of all `LdifChangeRecord` change records in document order.
+pub fn LdifDocument.changes(doc: LdifDocument) -> Vec<LdifChangeRecord> {
+    let out: Vec<LdifChangeRecord> = Vec.new<LdifChangeRecord>()
+    for i in 0u64..doc.records.len() {
+        if doc.records[i] is .Change(c) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Formats this `LdifDocument` using canonical RFC 2849 formatting (76-column folding + auto-Base64).
+pub fn LdifDocument.to_str(doc: LdifDocument) -> str {
+    format_ldif(doc)
+}
+
+priv fn add_attr_value(mut attrs: Vec<LdifAttr>, name: str, move val: LdifValue) {
+    for i in 0u64..attrs.len() {
+        if str_eq_ascii_ci(attrs[i].name, name) {
+            attrs[i].values.push(move val)
+            return
+        }
+    }
+    let values: Vec<LdifValue> = Vec.with_capacity<LdifValue>(1u64)
+    values.push(move val)
+    attrs.push(LdifAttr { name: name.clone(), values })
+}
+
+// --- RFC 2849 Safe-String Predicates ---
+
+/// True iff `b` is an RFC 2849 `SAFE-INIT-CHAR`
+/// (`0x01..=0x7F` excluding `LF`, `CR`, `SPACE`, `:`, `<`).
+@inline
+priv fn is_ldif_safe_init_char(b: u8) -> bool {
+    b >= 0x01u8 && b <= 0x7Fu8 && b != '\n' && b != '\r' && b != ' ' && b != ':' && b != '<'
+}
+
+/// True iff `b` is an RFC 2849 `SAFE-CHAR` (`0x01..=0x7F` excluding `LF`, `CR`).
+@inline
+priv fn is_ldif_safe_char(b: u8) -> bool {
+    b >= 0x01u8 && b <= 0x7Fu8 && b != '\n' && b != '\r'
+}
+
+/// True iff `bytes` can be emitted verbatim as an RFC 2849 `SAFE-STRING` without Base64 encoding.
+/// Also requires no trailing ASCII space (RFC 2849 Note 10) so values survive trimming intact.
+pub fn is_ldif_safe_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return true
+    }
+    if !is_ldif_safe_init_char(bytes[0u64]) {
+        return false
+    }
+    if bytes[n - 1u64] == ' ' {
+        return false
+    }
+    for i in 1u64..n {
+        if !is_ldif_safe_char(bytes[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// --- RFC 2849 Line Unfolding & Parser ---
+
+priv struct UnfoldedLine {
+    priv line_no: u64,
+    priv text: str,
+    priv is_blank: bool,
+}
+
+/// Parses an RFC 2849 LDIF document from a UTF-8 string.
+pub fn parse_ldif(s: str) -> LdifDocument fails { LdapScimError } {
+    parse_ldif_bytes(s)?
+}
+
+/// Parses an RFC 2849 LDIF document from raw bytes.
+pub fn parse_ldif_bytes(bytes: [u8]) -> LdifDocument fails { LdapScimError } {
+    let lines: Vec<UnfoldedLine> = unfold_ldif_lines(bytes)?
+    let n: u64 = lines.len()
+    let idx: u64 = 0u64
+    let version: Option<u64> = .None
+    let records: Vec<LdifRecord> = Vec.new<LdifRecord>()
+
+    // Skip leading blank lines
+    while idx < n && lines[idx].is_blank {
+        idx += 1u64
+    }
+    if idx == n {
+        return LdifDocument { version: .None, records }
+    }
+
+    // Check optional `version:` header
+    if is_version_line(lines[idx].text) {
+        let v: u64 = parse_version_line(lines[idx].text, lines[idx].line_no)?
+        version = .Some(v)
+        idx += 1u64
+        while idx < n && lines[idx].is_blank {
+            idx += 1u64
+        }
+    }
+
+    // Parse each blank-line-separated record block
+    while idx < n {
+        let rec_start: u64 = idx
+        while idx < n && !lines[idx].is_blank {
+            idx += 1u64
+        }
+        let rec_end: u64 = idx
+        if rec_end > rec_start {
+            let rec: LdifRecord = parse_ldif_record(lines, rec_start, rec_end)?
+            records.push(move rec)
+        }
+        while idx < n && lines[idx].is_blank {
+            idx += 1u64
+        }
+    }
+
+    LdifDocument { version, records }
+}
+
+priv fn unfold_ldif_lines(bytes: [u8]) -> Vec<UnfoldedLine> fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    let out: Vec<UnfoldedLine> = Vec.new<UnfoldedLine>()
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_cur: bool = false
+    let cur_line_no: u64 = 1u64
+
+    let pos: u64 = 0u64
+    let line_no: u64 = 1u64
+
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+            pos += 1u64
+        }
+        let end: u64 = pos
+        // Consume CRLF or LF (bare CR is rejected unless followed by LF)
+        if pos < n {
+            if bytes[pos] == '\r' {
+                if pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+                    pos += 2u64
+                } else {
+                    fail LdapScimError.InvalidLdif { line: line_no }
+                }
+            } else {
+                pos += 1u64
+            }
+        }
+
+        let seg_len: u64 = end - start
+        if seg_len == 0u64 {
+            // Blank line: flush active logical line (skipping comments) and emit blank separator
+            if has_cur {
+                flush_logical_line(mut out, cur.view_of(), cur_line_no)?
+                cur.clear()
+                has_cur = false
+            }
+            out.push(UnfoldedLine { line_no, text: "", is_blank: true })
+        } else if bytes[start] == ' ' {
+            // Continuation line (folded): MUST continue a prior non-blank line
+            if !has_cur {
+                fail LdapScimError.InvalidLdif { line: line_no }
+            }
+            if seg_len > 1u64 {
+                cur.push_bytes(bytes[(start + 1u64)..end])
+            }
+        } else {
+            // Start of a new logical line
+            if has_cur {
+                flush_logical_line(mut out, cur.view_of(), cur_line_no)?
+                cur.clear()
+            }
+            cur.push_bytes(bytes[start..end])
+            has_cur = true
+            cur_line_no = line_no
+        }
+
+        line_no += 1u64
+    }
+
+    if has_cur {
+        flush_logical_line(mut out, cur.view_of(), cur_line_no)?
+    }
+
+    out
+}
+
+priv fn flush_logical_line(mut out: Vec<UnfoldedLine>, raw: [u8], line_no: u64) fails { LdapScimError } {
+    if raw.len() == 0u64 {
+        return
+    }
+    // RFC 2849 comments start with `#` (may have had folded continuations already appended).
+    if raw[0u64] == '#' {
+        return
+    }
+    let text: str = slice_to_str(raw, 0u64, raw.len())?
+    out.push(UnfoldedLine { line_no, text, is_blank: false })
+}
+
+@derive(Copy, Eq, Show)
+priv enum ValueKind {
+    Plain,
+    Base64,
+    Url,
+}
+
+priv struct ParsedLineSpec {
+    priv attr: str,
+    priv kind: ValueKind,
+    priv raw_val: str,
+}
+
+priv fn parse_line_spec(line: str, line_no: u64) -> ParsedLineSpec fails { LdapScimError } {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let colon: u64 = 0u64
+    while colon < n && bs[colon] != ':' {
+        colon += 1u64
+    }
+    if colon == 0u64 || colon >= n {
+        fail LdapScimError.InvalidLdif { line: line_no }
+    }
+    let attr: str = slice_to_str(bs, 0u64, colon)?
+    let pos: u64 = colon + 1u64
+    let kind: ValueKind = .Plain
+    if pos < n && bs[pos] == ':' {
+        kind = .Base64
+        pos += 1u64
+    } else if pos < n && bs[pos] == '<' {
+        kind = .Url
+        pos += 1u64
+    }
+    // FILL = *SPACE
+    while pos < n && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    let raw_val: str = slice_to_str(bs, pos, n)?
+    ParsedLineSpec { attr, kind, raw_val }
+}
+
+priv fn decode_spec_value(spec: ParsedLineSpec, line_no: u64) -> LdifValue fails { LdapScimError } {
+    match spec.kind {
+        .Plain => .Text(spec.raw_val.clone()),
+        .Url => {
+            if spec.raw_val.len() == 0u64 {
+                fail LdapScimError.InvalidLdif { line: line_no }
+            }
+            .Url(spec.raw_val.clone())
+        },
+        .Base64 => {
+            let decoded: Vec<u8> = decode_ldif_base64(spec.raw_val, line_no)?
+            if std.bytes.is_valid_utf8(decoded.view_of()) {
+                let s: str = std.text.from_utf8(decoded) ?? ""
+                .Text(s)
+            } else {
+                .Bytes(move decoded)
+            }
+        },
+    }
+}
+
+priv fn decode_spec_utf8_text(spec: ParsedLineSpec, line_no: u64) -> str fails { LdapScimError } {
+    match spec.kind {
+        .Plain => spec.raw_val.clone(),
+        .Base64 => {
+            let decoded: Vec<u8> = decode_ldif_base64(spec.raw_val, line_no)?
+            try {
+                std.text.from_utf8(decoded)?
+            } catch {
+                std.Malformed { at } => fail LdapScimError.InvalidUtf8 { at },
+            }
+        },
+        .Url => fail LdapScimError.InvalidLdif { line: line_no },
+    }
+}
+
+priv fn decode_ldif_base64(raw: str, line_no: u64) -> Vec<u8> fails { LdapScimError } {
+    try {
+        std.enc.base64_decode_vec(raw, .Standard)?
+    } catch {
+        std.Malformed { .. } => fail LdapScimError.InvalidBase64 { line: line_no },
+    }
+}
+
+priv fn is_version_line(line: str) -> bool {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    let colon: u64 = 0u64
+    while colon < n && bs[colon] != ':' {
+        colon += 1u64
+    }
+    colon == 7u64 && bytes_eq_ascii_ci(bs[0u64..7u64], "version")
+}
+
+priv fn parse_version_line(line: str, line_no: u64) -> u64 fails { LdapScimError } {
+    let spec: ParsedLineSpec = parse_line_spec(line, line_no)?
+    if !(spec.kind is .Plain) || spec.raw_val.len() == 0u64 {
+        fail LdapScimError.InvalidLdifVersion { line: line_no }
+    }
+    let bs: [u8] = spec.raw_val
+    for i in 0u64..bs.len() {
+        if !is_ascii_digit(bs[i]) {
+            fail LdapScimError.InvalidLdifVersion { line: line_no }
+        }
+    }
+    let ver: u64 = try {
+        std.num.parse_u64(spec.raw_val)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail LdapScimError.InvalidLdifVersion { line: line_no },
+    }
+    if ver != 1u64 {
+        fail LdapScimError.InvalidLdifVersion { line: line_no }
+    }
+    ver
+}
+
+priv fn parse_ldif_record(lines: Vec<UnfoldedLine>, start: u64, end: u64) -> LdifRecord fails { LdapScimError } {
+    let first: view UnfoldedLine = lines[start]
+    let dn_spec: ParsedLineSpec = parse_line_spec(first.text, first.line_no)?
+    if !str_eq_ascii_ci(dn_spec.attr, "dn") {
+        fail LdapScimError.InvalidLdif { line: first.line_no }
+    }
+    let dn_str: str = decode_spec_utf8_text(dn_spec, first.line_no)?
+
+    let i: u64 = start + 1u64
+    if i == end {
+        // Record with only `dn:` and no attributes or changetype is invalid in RFC 2849
+        fail LdapScimError.InvalidLdif { line: first.line_no }
+    }
+
+    // Collect optional leading `control:` directives (valid only on change records)
+    let controls: Vec<LdifControl> = Vec.new<LdifControl>()
+    while i < end {
+        let sp: ParsedLineSpec = parse_line_spec(lines[i].text, lines[i].line_no)?
+        if str_eq_ascii_ci(sp.attr, "control") {
+            let ctrl: LdifControl = parse_ldif_control(lines[i].text, lines[i].line_no)?
+            controls.push(move ctrl)
+            i += 1u64
+        } else {
+            break
+        }
+    }
+
+    if i == end {
+        fail LdapScimError.InvalidLdifChange { line: lines[end - 1u64].line_no }
+    }
+
+    let next_spec: ParsedLineSpec = parse_line_spec(lines[i].text, lines[i].line_no)?
+    if str_eq_ascii_ci(next_spec.attr, "changetype") {
+        if !(next_spec.kind is .Plain) {
+            fail LdapScimError.InvalidLdifChange { line: lines[i].line_no }
+        }
+        let change: LdifChangeType = parse_ldif_change(next_spec.raw_val, lines, i + 1u64, end, lines[i].line_no)?
+        return .Change(LdifChangeRecord { dn: dn_str, controls, change })
+    }
+
+    if controls.len() > 0u64 {
+        // `control:` is only permitted before `changetype:`
+        fail LdapScimError.InvalidLdifChange { line: lines[i].line_no }
+    }
+
+    // Content record: remaining lines are `attrval-spec`
+    let attrs: Vec<LdifAttr> = Vec.new<LdifAttr>()
+    while i < end {
+        let ln: view UnfoldedLine = lines[i]
+        let sp: ParsedLineSpec = parse_line_spec(ln.text, ln.line_no)?
+        let attr_bytes: [u8] = sp.attr
+        if !is_valid_attr_description_slice(attr_bytes, 0u64, attr_bytes.len()) {
+            fail LdapScimError.InvalidLdif { line: ln.line_no }
+        }
+        let val: LdifValue = decode_spec_value(sp, ln.line_no)?
+        add_attr_value(mut attrs, sp.attr, move val)
+        i += 1u64
+    }
+
+    .Content(LdifEntry { dn: dn_str, attrs })
+}
+
+priv fn parse_ldif_control(line: str, line_no: u64) -> LdifControl fails { LdapScimError } {
+    // control: <ldap-oid> [SP ("true"|"false")] [(":" | "::" | ":<") FILL value]
+    let spec: ParsedLineSpec = parse_line_spec(line, line_no)?
+    if !(spec.kind is .Plain) {
+        fail LdapScimError.InvalidLdifChange { line: line_no }
+    }
+    let bs: [u8] = spec.raw_val
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    // Read numeric OID
+    let oid_start: u64 = pos
+    while pos < n && bs[pos] != ' ' && bs[pos] != ':' {
+        pos += 1u64
+    }
+    if !is_valid_numeric_oid_slice(bs, oid_start, pos) {
+        fail LdapScimError.InvalidLdifChange { line: line_no }
+    }
+    let oid: str = slice_to_str(bs, oid_start, pos)?
+    while pos < n && bs[pos] == ' ' {
+        pos += 1u64
+    }
+
+    let criticality: Option<bool> = .None
+    if pos < n && bs[pos] != ':' {
+        let tok_start: u64 = pos
+        while pos < n && bs[pos] != ' ' && bs[pos] != ':' {
+            pos += 1u64
+        }
+        let tok: [u8] = bs[tok_start..pos]
+        if bytes_eq_ascii_ci(tok, "true") {
+            criticality = .Some(true)
+        } else if bytes_eq_ascii_ci(tok, "false") {
+            criticality = .Some(false)
+        } else {
+            fail LdapScimError.InvalidLdifChange { line: line_no }
+        }
+        while pos < n && bs[pos] == ' ' {
+            pos += 1u64
+        }
+    }
+
+    let value: Option<LdifValue> = .None
+    if pos < n {
+        if bs[pos] != ':' {
+            fail LdapScimError.InvalidLdifChange { line: line_no }
+        }
+        pos += 1u64
+        let vkind: ValueKind = .Plain
+        if pos < n && bs[pos] == ':' {
+            vkind = .Base64
+            pos += 1u64
+        } else if pos < n && bs[pos] == '<' {
+            vkind = .Url
+            pos += 1u64
+        }
+        while pos < n && bs[pos] == ' ' {
+            pos += 1u64
+        }
+        let vraw: str = slice_to_str(bs, pos, n)?
+        let vsp: ParsedLineSpec = ParsedLineSpec { attr: "control", kind: vkind, raw_val: vraw }
+        value = .Some(decode_spec_value(vsp, line_no)?)
+    }
+
+    LdifControl { oid, criticality, value }
+}
+
+priv fn parse_ldif_change(
+    ct_raw: str,
+    lines: Vec<UnfoldedLine>,
+    start: u64,
+    end: u64,
+    ct_line_no: u64,
+) -> LdifChangeType fails { LdapScimError } {
+    if str_eq_ascii_ci(ct_raw, "add") {
+        if start == end {
+            fail LdapScimError.InvalidLdifChange { line: ct_line_no }
+        }
+        let attrs: Vec<LdifAttr> = Vec.new<LdifAttr>()
+        for i in start..end {
+            let ln: view UnfoldedLine = lines[i]
+            let sp: ParsedLineSpec = parse_line_spec(ln.text, ln.line_no)?
+            let ab: [u8] = sp.attr
+            if !is_valid_attr_description_slice(ab, 0u64, ab.len()) {
+                fail LdapScimError.InvalidLdifChange { line: ln.line_no }
+            }
+            let val: LdifValue = decode_spec_value(sp, ln.line_no)?
+            add_attr_value(mut attrs, sp.attr, move val)
+        }
+        return .Add(move attrs)
+    }
+
+    if str_eq_ascii_ci(ct_raw, "delete") {
+        if start != end {
+            fail LdapScimError.InvalidLdifChange { line: lines[start].line_no }
+        }
+        return .Delete
+    }
+
+    if str_eq_ascii_ci(ct_raw, "modify") {
+        let mods: Vec<LdifModification> = Vec.new<LdifModification>()
+        let i: u64 = start
+        while i < end {
+            let hdr_ln: view UnfoldedLine = lines[i]
+            let hdr: ParsedLineSpec = parse_line_spec(hdr_ln.text, hdr_ln.line_no)?
+            if !(hdr.kind is .Plain) {
+                fail LdapScimError.InvalidLdifChange { line: hdr_ln.line_no }
+            }
+            let op: LdifModOp = if str_eq_ascii_ci(hdr.attr, "add") {
+                .Add
+            } else if str_eq_ascii_ci(hdr.attr, "delete") {
+                .Delete
+            } else if str_eq_ascii_ci(hdr.attr, "replace") {
+                .Replace
+            } else {
+                fail LdapScimError.InvalidLdifChange { line: hdr_ln.line_no }
+            }
+            let target_attr: str = hdr.raw_val.clone()
+            let tb: [u8] = target_attr
+            if !is_valid_attr_description_slice(tb, 0u64, tb.len()) {
+                fail LdapScimError.InvalidLdifChange { line: hdr_ln.line_no }
+            }
+            i += 1u64
+            let values: Vec<LdifValue> = Vec.new<LdifValue>()
+            let saw_dash: bool = false
+            while i < end {
+                let ln: view UnfoldedLine = lines[i]
+                if ln.text == "-" {
+                    saw_dash = true
+                    i += 1u64
+                    break
+                }
+                let sp: ParsedLineSpec = parse_line_spec(ln.text, ln.line_no)?
+                if !str_eq_ascii_ci(sp.attr, target_attr) {
+                    fail LdapScimError.InvalidLdifChange { line: ln.line_no }
+                }
+                let val: LdifValue = decode_spec_value(sp, ln.line_no)?
+                values.push(move val)
+                i += 1u64
+            }
+            if !saw_dash {
+                fail LdapScimError.InvalidLdifChange { line: hdr_ln.line_no }
+            }
+            mods.push(LdifModification { op, attr: target_attr, values })
+        }
+        return .Modify(move mods)
+    }
+
+    if str_eq_ascii_ci(ct_raw, "modrdn") || str_eq_ascii_ci(ct_raw, "moddn") {
+        let is_moddn: bool = str_eq_ascii_ci(ct_raw, "moddn")
+        if end - start < 2u64 || end - start > 3u64 {
+            fail LdapScimError.InvalidLdifChange { line: ct_line_no }
+        }
+        let rdn_ln: view UnfoldedLine = lines[start]
+        let rdn_sp: ParsedLineSpec = parse_line_spec(rdn_ln.text, rdn_ln.line_no)?
+        if !str_eq_ascii_ci(rdn_sp.attr, "newrdn") {
+            fail LdapScimError.InvalidLdifChange { line: rdn_ln.line_no }
+        }
+        let new_rdn: str = decode_spec_utf8_text(rdn_sp, rdn_ln.line_no)?
+
+        let del_ln: view UnfoldedLine = lines[start + 1u64]
+        let del_sp: ParsedLineSpec = parse_line_spec(del_ln.text, del_ln.line_no)?
+        if !str_eq_ascii_ci(del_sp.attr, "deleteoldrdn") || !(del_sp.kind is .Plain) {
+            fail LdapScimError.InvalidLdifChange { line: del_ln.line_no }
+        }
+        let delete_old_rdn: bool = if del_sp.raw_val == "1" {
+            true
+        } else if del_sp.raw_val == "0" {
+            false
+        } else {
+            fail LdapScimError.InvalidLdifChange { line: del_ln.line_no }
+        }
+
+        let new_superior: Option<str> = .None
+        if end - start == 3u64 {
+            let sup_ln: view UnfoldedLine = lines[start + 2u64]
+            let sup_sp: ParsedLineSpec = parse_line_spec(sup_ln.text, sup_ln.line_no)?
+            if !str_eq_ascii_ci(sup_sp.attr, "newsuperior") {
+                fail LdapScimError.InvalidLdifChange { line: sup_ln.line_no }
+            }
+            new_superior = .Some(decode_spec_utf8_text(sup_sp, sup_ln.line_no)?)
+        }
+
+        return if is_moddn {
+            .ModDn { new_rdn, delete_old_rdn, new_superior }
+        } else {
+            .ModRdn { new_rdn, delete_old_rdn, new_superior }
+        }
+    }
+
+    fail LdapScimError.InvalidLdifChange { line: ct_line_no }
+}
+
+// --- RFC 2849 Canonical Writer (76-column Folding + Auto-Base64) ---
+
+/// Formats an `LdifDocument` as canonical RFC 2849 LDIF text:
+/// - Automatically Base64-encodes (`::`) any DN, `newrdn`, `newsuperior`, or attribute value
+///   containing non-`SAFE-STRING` bytes or a trailing space.
+/// - Automatically folds any line exceeding 76 columns (`\n ` continuation).
+pub fn format_ldif(doc: LdifDocument) -> str {
+    format_ldif_with_width(doc, LDIF_LINE_WIDTH)
+}
+
+/// Formats an `LdifDocument` with a custom maximum line width `max_cols` (clamped to `>= 2`).
+pub fn format_ldif_with_width(doc: LdifDocument, max_cols: u64) -> str {
+    let width: u64 = if max_cols < 2u64 { 2u64 } else { max_cols }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if doc.version is .Some(v) {
+        let vline: str = "version: ${v}"
+        push_folded_line(mut out, vline, width)
+        if doc.records.len() > 0u64 {
+            out.push_byte('\n')
+        }
+    }
+
+    for i in 0u64..doc.records.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        match doc.records[i] {
+            .Content(entry) => {
+                push_ldif_text_attr(mut out, "dn", entry.dn, width)
+                push_ldif_attrs(mut out, entry.attrs, width)
+            },
+            .Change(chg) => {
+                push_ldif_text_attr(mut out, "dn", chg.dn, width)
+                for c in 0u64..chg.controls.len() {
+                    push_ldif_control(mut out, chg.controls[c], width)
+                }
+                match chg.change {
+                    .Add(attrs) => {
+                        push_folded_line(mut out, "changetype: add", width)
+                        push_ldif_attrs(mut out, attrs, width)
+                    },
+                    .Delete => {
+                        push_folded_line(mut out, "changetype: delete", width)
+                    },
+                    .Modify(mods) => {
+                        push_folded_line(mut out, "changetype: modify", width)
+                        for m in 0u64..mods.len() {
+                            let md: view LdifModification = mods[m]
+                            let op_str: str = match md.op {
+                                .Add => "add",
+                                .Delete => "delete",
+                                .Replace => "replace",
+                            }
+                            let hdr: str = "${op_str}: ${md.attr}"
+                            push_folded_line(mut out, hdr, width)
+                            for k in 0u64..md.values.len() {
+                                push_ldif_value_attr(mut out, md.attr, md.values[k], width)
+                            }
+                            out.push_str("-\n")
+                        }
+                    },
+                    .ModRdn { new_rdn, delete_old_rdn, new_superior } => {
+                        push_folded_line(mut out, "changetype: modrdn", width)
+                        push_ldif_text_attr(mut out, "newrdn", new_rdn, width)
+                        let del_s: str = if delete_old_rdn { "deleteoldrdn: 1" } else { "deleteoldrdn: 0" }
+                        push_folded_line(mut out, del_s, width)
+                        if new_superior is .Some(sup) {
+                            push_ldif_text_attr(mut out, "newsuperior", sup, width)
+                        }
+                    },
+                    .ModDn { new_rdn, delete_old_rdn, new_superior } => {
+                        push_folded_line(mut out, "changetype: moddn", width)
+                        push_ldif_text_attr(mut out, "newrdn", new_rdn, width)
+                        let del_s: str = if delete_old_rdn { "deleteoldrdn: 1" } else { "deleteoldrdn: 0" }
+                        push_folded_line(mut out, del_s, width)
+                        if new_superior is .Some(sup) {
+                            push_ldif_text_attr(mut out, "newsuperior", sup, width)
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn push_ldif_attrs(mut out: std.bytes.Bytes, attrs: Vec<LdifAttr>, width: u64) {
+    for i in 0u64..attrs.len() {
+        let attr: view LdifAttr = attrs[i]
+        for j in 0u64..attr.values.len() {
+            push_ldif_value_attr(mut out, attr.name, attr.values[j], width)
+        }
+    }
+}
+
+priv fn push_ldif_text_attr(mut out: std.bytes.Bytes, name: str, val: str, width: u64) {
+    let bs: [u8] = val
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.push_str(name)
+    if bs.len() == 0u64 {
+        line.push_byte(':')
+    } else if is_ldif_safe_bytes(bs) {
+        line.push_str(": ")
+        line.push_bytes(bs)
+    } else {
+        line.push_str(":: ")
+        let b64: str = std.enc.base64_str(bs, .Standard)
+        line.push_str(b64)
+    }
+    let line_str: str = line.to_str() ?? ""
+    push_folded_line(mut out, line_str, width)
+}
+
+priv fn push_ldif_value_attr(mut out: std.bytes.Bytes, name: str, val: LdifValue, width: u64) {
+    match val {
+        .Text(s) => push_ldif_text_attr(mut out, name, s, width),
+        .Bytes(bs) => {
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            line.push_str(name)
+            line.push_str(":: ")
+            let b64: str = std.enc.base64_str(bs.view_of(), .Standard)
+            line.push_str(b64)
+            let line_str: str = line.to_str() ?? ""
+            push_folded_line(mut out, line_str, width)
+        },
+        .Url(u) => {
+            let line: std.bytes.Bytes = std.bytes.Bytes.new()
+            line.push_str(name)
+            line.push_str(":< ")
+            line.push_str(u)
+            let line_str: str = line.to_str() ?? ""
+            push_folded_line(mut out, line_str, width)
+        },
+    }
+}
+
+priv fn push_ldif_control(mut out: std.bytes.Bytes, ctrl: LdifControl, width: u64) {
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    line.push_str("control: ")
+    line.push_str(ctrl.oid)
+    if ctrl.criticality is .Some(crit) {
+        if crit { line.push_str(" true") } else { line.push_str(" false") }
+    }
+    if ctrl.value is .Some(v) {
+        match v {
+            .Text(s) => {
+                let bs: [u8] = s
+                if is_ldif_safe_bytes(bs) {
+                    line.push_str(": ")
+                    line.push_bytes(bs)
+                } else {
+                    line.push_str(":: ")
+                    line.push_str(std.enc.base64_str(bs, .Standard))
+                }
+            },
+            .Bytes(bs) => {
+                line.push_str(":: ")
+                line.push_str(std.enc.base64_str(bs.view_of(), .Standard))
+            },
+            .Url(u) => {
+                line.push_str(":< ")
+                line.push_str(u)
+            },
+        }
+    }
+    let line_str: str = line.to_str() ?? ""
+    push_folded_line(mut out, line_str, width)
+}
+
+/// Writes `line` followed by `\n`, folding at `width` columns (`\n ` continuation).
+/// Respects UTF-8 character boundaries if `line` ever contains multi-byte characters.
+priv fn push_folded_line(mut out: std.bytes.Bytes, line: str, width: u64) {
+    let bs: [u8] = line
+    let n: u64 = bs.len()
+    if n <= width {
+        out.push_bytes(bs)
+        out.push_byte('\n')
+        return
+    }
+    let pos: u64 = 0u64
+    let first: bool = true
+    while pos < n {
+        let cap: u64 = if first { width } else { width - 1u64 }
+        if !first {
+            out.push_byte(' ')
+        }
+        let target: u64 = if pos + cap >= n { n } else { pos + cap }
+        let cut: u64 = if target < n { line.floor_char_boundary(target) } else { n }
+        let next_pos: u64 = if cut <= pos {
+            // Single UTF-8 scalar wider than `cap`; advance by one full codepoint
+            let d = std.text.decode_char(line, pos)
+            pos + d.len
+        } else {
+            cut
+        }
+        out.push_bytes(bs[pos..next_pos])
+        out.push_byte('\n')
+        pos = next_pos
+        first = false
+    }
+}

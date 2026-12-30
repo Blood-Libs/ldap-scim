@@ -1,0 +1,68 @@
+/// Error types for RFC 4514 LDAP DNs, RFC 4515 LDAP Search Filters,
+/// RFC 2849 LDIF documents, and RFC 7644 SCIM 2.0 Filters & PatchOps.
+namespace ldap_scim
+
+/// Errors returned while parsing, validating, evaluating, or patching LDAP/LDIF/SCIM data.
+@derive(Copy, Eq, Show)
+pub enum LdapScimError {
+    /// Input is empty where a non-empty construct is required.
+    Empty,
+    /// Invalid UTF-8 sequence encountered at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Malformed RFC 4514 Distinguished Name syntax at byte offset `at`.
+    InvalidDn { pub at: u64 },
+    /// Invalid attribute type (descriptive keystring or numeric OID) at byte offset `at`.
+    InvalidAttributeType { pub at: u64 },
+    /// Invalid escape sequence (e.g. truncated `\X`, non-hex, or unsupported escaped char) at byte offset `at`.
+    InvalidEscape { pub at: u64 },
+    /// Malformed RFC 4514 `#hexstring` BER value at byte offset `at`.
+    InvalidHexString { pub at: u64 },
+    /// Malformed RFC 4515 LDAP search filter syntax at byte offset `at`.
+    InvalidLdapFilter { pub at: u64 },
+    /// Nesting depth exceeded the configured safety ceiling `limit`.
+    MaxDepthExceeded { pub limit: u64 },
+    /// Malformed RFC 2849 LDIF syntax at line `line` (1-based).
+    InvalidLdif { pub line: u64 },
+    /// Invalid Base64 payload in an LDIF `::` value at line `line` (1-based).
+    InvalidBase64 { pub line: u64 },
+    /// Unsupported or invalid LDIF `version:` header value at line `line` (1-based).
+    InvalidLdifVersion { pub line: u64 },
+    /// Invalid LDIF `changetype:` or modify operation specification at line `line` (1-based).
+    InvalidLdifChange { pub line: u64 },
+    /// Malformed RFC 7644 SCIM 2.0 filter syntax at byte offset `at`.
+    InvalidScimFilter { pub at: u64 },
+    /// Malformed RFC 7644 SCIM 2.0 attribute path or value-filter path at byte offset `at`.
+    InvalidScimPath { pub at: u64 },
+    /// Malformed RFC 7644 SCIM 2.0 PatchOp operation (missing required path/value or invalid op).
+    InvalidPatchOp,
+    /// SCIM 2.0 PatchOp target is incompatible with the operation (e.g., non-object root or non-array filter target).
+    InvalidPatchTarget,
+    /// SCIM 2.0 PatchOp `replace` valuePath filter matched zero elements (RFC 7644 §3.5.2.3 `noTarget`).
+    PatchNoTarget,
+    /// Invalid JSON syntax while decoding a SCIM 2.0 PatchOp document or literal at byte offset `at`.
+    InvalidJson { pub at: u64 },
+}
+
+/// Formats an `LdapScimError` into a human-readable diagnostic string.
+pub fn LdapScimError.format(e: LdapScimError) -> str {
+    match e {
+        .Empty => "input is empty",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .InvalidDn { at } => "invalid RFC 4514 Distinguished Name at byte offset ${at}",
+        .InvalidAttributeType { at } => "invalid LDAP attribute type or OID at byte offset ${at}",
+        .InvalidEscape { at } => "invalid escape sequence at byte offset ${at}",
+        .InvalidHexString { at } => "invalid RFC 4514 #hexstring at byte offset ${at}",
+        .InvalidLdapFilter { at } => "invalid RFC 4515 LDAP search filter at byte offset ${at}",
+        .MaxDepthExceeded { limit } => "maximum nesting depth (${limit}) exceeded",
+        .InvalidLdif { line } => "invalid RFC 2849 LDIF syntax at line ${line}",
+        .InvalidBase64 { line } => "invalid Base64 value in LDIF at line ${line}",
+        .InvalidLdifVersion { line } => "invalid LDIF version specification at line ${line}",
+        .InvalidLdifChange { line } => "invalid LDIF change record at line ${line}",
+        .InvalidScimFilter { at } => "invalid RFC 7644 SCIM 2.0 filter at byte offset ${at}",
+        .InvalidScimPath { at } => "invalid RFC 7644 SCIM 2.0 path at byte offset ${at}",
+        .InvalidPatchOp => "invalid RFC 7644 SCIM 2.0 PatchOp operation",
+        .InvalidPatchTarget => "invalid target type for SCIM 2.0 PatchOp operation",
+        .PatchNoTarget => "SCIM 2.0 PatchOp valuePath filter matched no target elements (noTarget)",
+        .InvalidJson { at } => "invalid JSON payload at byte offset ${at}",
+    }
+}

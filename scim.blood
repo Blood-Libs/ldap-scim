@@ -1,0 +1,1748 @@
+/// RFC 7644 — System for Cross-domain Identity Management (SCIM 2.0):
+/// Filtering (§3.4.2.2) and PatchOp Engine (§3.5.2).
+///
+/// Implements:
+/// - Complete SCIM 2.0 Filter AST (`And`, `Or`, `Not`, `Compare`, `Present`, `ValuePath`)
+/// - All RFC 7644 operators (`eq`, `ne`, `co`, `sw`, `ew`, `pr`, `gt`, `ge`, `lt`, `le`, case-insensitive)
+/// - Exact operator precedence `(...) > not > and > or`, URN schema-prefixed attribute paths,
+///   JSON primitive literals, `max_depth = 64` recursion guard, and canonical formatter (`to_str`)
+/// - Deterministic filter evaluator (`eval_scim_filter`) directly over `std.json.Value`
+/// - Full RFC 7644 §3.5.2 PatchOp engine (`apply_scim_patch`) supporting `add`, `remove`, `replace`
+///   across top-level attributes, nested sub-attributes, URN extensions, pathless objects, and
+///   value-selection array filters (`emails[type eq "work"].value`, `members[value eq "u1"]`).
+namespace ldap_scim
+
+// --- SCIM 2.0 Filter AST Types (RFC 7644 §3.4.2.2) ---
+
+/// Comparison operators defined by RFC 7644 §3.4.2.2 (parsed case-insensitively).
+@derive(Copy, Eq, Show)
+pub enum ScimCompareOp {
+    /// Equal (`eq`)
+    Eq,
+    /// Not equal (`ne`)
+    Ne,
+    /// Contains (`co`)
+    Co,
+    /// Starts with (`sw`)
+    Sw,
+    /// Ends with (`ew`)
+    Ew,
+    /// Greater than (`gt`)
+    Gt,
+    /// Greater than or equal (`ge`)
+    Ge,
+    /// Less than (`lt`)
+    Lt,
+    /// Less than or equal (`le`)
+    Le,
+}
+
+/// Returns the canonical lowercase RFC 7644 keyword for `op`.
+pub fn ScimCompareOp.as_str(op: ScimCompareOp) -> str {
+    match op {
+        .Eq => "eq",
+        .Ne => "ne",
+        .Co => "co",
+        .Sw => "sw",
+        .Ew => "ew",
+        .Gt => "gt",
+        .Ge => "ge",
+        .Lt => "lt",
+        .Le => "le",
+    }
+}
+
+/// Primitive JSON comparison literal (`compValue`) in a SCIM 2.0 filter (RFC 7644 §3.4.2.2).
+@derive(Eq, Show)
+pub enum ScimValue {
+    Null,
+    Bool(bool),
+    Number(std.json.Number),
+    Str(str),
+}
+
+/// Constructs a `ScimValue.Str`.
+pub fn ScimValue.from_str(s: str) -> ScimValue {
+    .Str(s.clone())
+}
+
+/// Constructs a `ScimValue.Number` from an `i64`.
+pub fn ScimValue.from_i64(n: i64) -> ScimValue {
+    let s: str = ""
+    s.push_i64(n)
+    .Number(std.json.Number { text: s })
+}
+
+/// Constructs a `ScimValue.Number` from a finite `f64`, or `ScimValue.Null` if non-finite.
+pub fn ScimValue.from_f64(n: f64) -> ScimValue {
+    if !std.f64.is_finite(n) {
+        .Null
+    } else {
+        .Number(std.json.Number { text: std.json.encode(n) })
+    }
+}
+
+/// Converts a `ScimValue` into its corresponding `std.json.Value`.
+pub fn ScimValue.to_json(v: ScimValue) -> std.json.Value {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool { value: b },
+        .Number(n) => .Number { value: n.clone() },
+        .Str(s) => .Str { value: s.clone() },
+    }
+}
+
+/// RFC 7644 `attrPath`: optional schema URI prefix, attribute name, and optional `.subAttr`.
+/// Example: `urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:manager.displayName`.
+@derive(Eq, Show)
+pub struct ScimAttrPath {
+    pub schema_uri: Option<str>,
+    pub attr_name: str,
+    pub sub_attr: Option<str>,
+}
+
+/// Creates a simple `ScimAttrPath` with no schema URI and no sub-attribute.
+pub fn ScimAttrPath.simple(attr_name: str) -> ScimAttrPath {
+    ScimAttrPath { schema_uri: .None, attr_name: attr_name.clone(), sub_attr: .None }
+}
+
+/// Creates a `ScimAttrPath` with a sub-attribute (`attr.sub`).
+pub fn ScimAttrPath.with_sub(attr_name: str, sub_attr: str) -> ScimAttrPath {
+    ScimAttrPath { schema_uri: .None, attr_name: attr_name.clone(), sub_attr: .Some(sub_attr.clone()) }
+}
+
+/// Formats `p` in canonical RFC 7644 `attrPath` syntax.
+pub fn ScimAttrPath.to_str(p: ScimAttrPath) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_scim_attr_path(mut out, p)
+    out.to_str() ?? ""
+}
+
+priv fn push_scim_attr_path(mut out: std.bytes.Bytes, p: ScimAttrPath) {
+    if p.schema_uri is .Some(uri) {
+        out.push_str(uri)
+        out.push_byte(':')
+    }
+    out.push_str(p.attr_name)
+    if p.sub_attr is .Some(sub) {
+        out.push_byte('.')
+        out.push_str(sub)
+    }
+}
+
+/// Complete RFC 7644 §3.4.2.2 SCIM 2.0 Filter AST.
+@derive(Eq, Show)
+pub enum ScimFilter {
+    /// Logical conjunction (`left and right`).
+    And { pub left: Box<ScimFilter>, pub right: Box<ScimFilter> },
+    /// Logical disjunction (`left or right`).
+    Or { pub left: Box<ScimFilter>, pub right: Box<ScimFilter> },
+    /// Logical negation (`not (inner)`).
+    Not(Box<ScimFilter>),
+    /// Presence test (`path pr`).
+    Present(ScimAttrPath),
+    /// Attribute comparison (`path op value`).
+    Compare { pub path: ScimAttrPath, pub op: ScimCompareOp, pub value: ScimValue },
+    /// Complex/multi-valued attribute value filter (`attrPath[subFilter]`).
+    ValuePath { pub attr_path: ScimAttrPath, pub sub_filter: Box<ScimFilter> },
+}
+
+/// Formats `f` into canonical RFC 7644 §3.4.2.2 filter text preserving exact precedence and grouping.
+pub fn ScimFilter.to_str(f: ScimFilter) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_scim_filter(mut out, f)
+    out.to_str() ?? ""
+}
+
+priv fn push_scim_filter(mut out: std.bytes.Bytes, f: ScimFilter) {
+    match f {
+        .Or { left, right } => {
+            push_scim_filter(mut out, left.view())
+            out.push_str(" or ")
+            let r: view ScimFilter = right.view()
+            if r is .Or { .. } {
+                out.push_byte('(')
+                push_scim_filter(mut out, r)
+                out.push_byte(')')
+            } else {
+                push_scim_filter(mut out, r)
+            }
+        },
+        .And { left, right } => {
+            let l: view ScimFilter = left.view()
+            if l is .Or { .. } {
+                out.push_byte('(')
+                push_scim_filter(mut out, l)
+                out.push_byte(')')
+            } else {
+                push_scim_filter(mut out, l)
+            }
+            out.push_str(" and ")
+            let r: view ScimFilter = right.view()
+            if r is .Or { .. } | .And { .. } {
+                out.push_byte('(')
+                push_scim_filter(mut out, r)
+                out.push_byte(')')
+            } else {
+                push_scim_filter(mut out, r)
+            }
+        },
+        .Not(inner) => {
+            out.push_str("not (")
+            push_scim_filter(mut out, inner.view())
+            out.push_byte(')')
+        },
+        .Present(path) => {
+            push_scim_attr_path(mut out, path)
+            out.push_str(" pr")
+        },
+        .Compare { path, op, value } => {
+            push_scim_attr_path(mut out, path)
+            out.push_byte(' ')
+            out.push_str(op.as_str())
+            out.push_byte(' ')
+            out.push_str(value.to_json().encode())
+        },
+        .ValuePath { attr_path, sub_filter } => {
+            push_scim_attr_path(mut out, attr_path)
+            out.push_byte('[')
+            push_scim_filter(mut out, sub_filter.view())
+            out.push_byte(']')
+        },
+    }
+}
+
+// --- SCIM 2.0 PatchOp Types (RFC 7644 §3.5.2) ---
+
+/// Patch operation kind in RFC 7644 §3.5.2 (`add`, `remove`, `replace`).
+@derive(Copy, Eq, Show)
+pub enum PatchOpKind {
+    Add,
+    Remove,
+    Replace,
+}
+
+/// Target path for a SCIM 2.0 PatchOp (RFC 7644 §3.5.2).
+/// Supports simple attributes (`displayName`), sub-attributes (`name.familyName`),
+/// URN-qualified paths (`urn:...:User:department`), and array value filters
+/// (`emails[type eq "work"].value`, `members[value eq "u1"]`).
+@derive(Eq, Show)
+pub enum ScimPath {
+    /// Direct attribute or sub-attribute path.
+    Attr(ScimAttrPath),
+    /// Multi-valued attribute selection filter with optional trailing `.subAttr`.
+    ValueFilter {
+        pub attr_path: ScimAttrPath,
+        pub filter: Box<ScimFilter>,
+        pub sub_attr: Option<str>,
+    },
+}
+
+/// Formats a `ScimPath` into canonical RFC 7644 path notation.
+pub fn ScimPath.to_str(p: ScimPath) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match p {
+        .Attr(ap) => push_scim_attr_path(mut out, ap),
+        .ValueFilter { attr_path, filter, sub_attr } => {
+            push_scim_attr_path(mut out, attr_path)
+            out.push_byte('[')
+            push_scim_filter(mut out, filter.view())
+            out.push_byte(']')
+            if sub_attr is .Some(sub) {
+                out.push_byte('.')
+                out.push_str(sub)
+            }
+        },
+    }
+    out.to_str() ?? ""
+}
+
+/// Single SCIM 2.0 PatchOp operation (RFC 7644 §3.5.2).
+@derive(Eq, Show)
+pub struct PatchOperation {
+    pub op: PatchOpKind,
+    pub path: Option<ScimPath>,
+    pub value: Option<std.json.Value>,
+}
+
+/// Convenience constructor for a `PatchOpKind.Add` operation.
+pub fn PatchOperation.add(move path: Option<ScimPath>, move value: std.json.Value) -> PatchOperation {
+    PatchOperation { op: .Add, path, value: .Some(move value) }
+}
+
+/// Convenience constructor for a `PatchOpKind.Remove` operation.
+pub fn PatchOperation.remove(move path: ScimPath) -> PatchOperation {
+    PatchOperation { op: .Remove, path: .Some(move path), value: .None }
+}
+
+/// Convenience constructor for a `PatchOpKind.Replace` operation.
+pub fn PatchOperation.replace(move path: Option<ScimPath>, move value: std.json.Value) -> PatchOperation {
+    PatchOperation { op: .Replace, path, value: .Some(move value) }
+}
+
+// --- SCIM 2.0 Filter & Path Parser ---
+
+@inline
+priv fn is_scim_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_scim_ws(bytes: [u8], mut pos: u64) {
+    while pos < bytes.len() && is_scim_ws(bytes[pos]) {
+        pos += 1u64
+    }
+}
+
+/// Parses an RFC 7644 §3.4.2.2 SCIM 2.0 filter with default depth ceiling (`max_depth = 64`).
+pub fn parse_scim_filter(s: str) -> ScimFilter fails { LdapScimError } {
+    parse_scim_filter_bytes_with_max_depth(s, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an RFC 7644 §3.4.2.2 SCIM 2.0 filter from bytes with default depth ceiling (`64`).
+pub fn parse_scim_filter_bytes(bytes: [u8]) -> ScimFilter fails { LdapScimError } {
+    parse_scim_filter_bytes_with_max_depth(bytes, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parses an RFC 7644 §3.4.2.2 SCIM 2.0 filter with explicit `max_depth`.
+pub fn parse_scim_filter_with_max_depth(s: str, max_depth: u64) -> ScimFilter fails { LdapScimError } {
+    parse_scim_filter_bytes_with_max_depth(s, max_depth)?
+}
+
+/// Parses an RFC 7644 §3.4.2.2 SCIM 2.0 filter from bytes with explicit `max_depth`.
+pub fn parse_scim_filter_bytes_with_max_depth(bytes: [u8], max_depth: u64) -> ScimFilter fails { LdapScimError } {
+    let pos: u64 = 0u64
+    skip_scim_ws(bytes, mut pos)
+    if pos >= bytes.len() {
+        fail LdapScimError.Empty
+    }
+    let f: ScimFilter = parse_scim_or(bytes, mut pos, 0u64, max_depth, false)?
+    skip_scim_ws(bytes, mut pos)
+    if pos != bytes.len() {
+        fail LdapScimError.InvalidScimFilter { at: pos }
+    }
+    f
+}
+
+/// Parses an RFC 7644 §3.5.2 SCIM 2.0 PatchOp target path (e.g. `emails[type eq "work"].value`).
+pub fn parse_scim_path(s: str) -> ScimPath fails { LdapScimError } {
+    parse_scim_path_bytes(s)?
+}
+
+/// Parses an RFC 7644 §3.5.2 SCIM 2.0 PatchOp target path from raw bytes.
+pub fn parse_scim_path_bytes(bytes: [u8]) -> ScimPath fails { LdapScimError } {
+    let pos: u64 = 0u64
+    skip_scim_ws(bytes, mut pos)
+    if pos >= bytes.len() {
+        fail LdapScimError.Empty
+    }
+    let attr_path: ScimAttrPath = parse_scim_attr_path_at(bytes, mut pos, true)?
+    if pos < bytes.len() && bytes[pos] == '[' {
+        // ValueFilter path: `attrPath[valFilter][.subAttr]`
+        if attr_path.sub_attr.is_some() {
+            // Filter applies to an attribute, not a nested sub-attribute after `.`
+            fail LdapScimError.InvalidScimPath { at: pos }
+        }
+        pos += 1u64
+        let sub_f: ScimFilter = parse_scim_or(bytes, mut pos, 1u64, DEFAULT_MAX_DEPTH, true)?
+        skip_scim_ws(bytes, mut pos)
+        if pos >= bytes.len() || bytes[pos] != ']' {
+            fail LdapScimError.InvalidScimPath { at: pos }
+        }
+        pos += 1u64
+        let sub_attr: Option<str> = .None
+        if pos < bytes.len() && bytes[pos] == '.' {
+            pos += 1u64
+            let sub_start: u64 = pos
+            while pos < bytes.len() && is_scim_namechar(bytes[pos]) {
+                pos += 1u64
+            }
+            if !is_valid_scim_attr_name(bytes, sub_start, pos) {
+                fail LdapScimError.InvalidScimPath { at: sub_start }
+            }
+            sub_attr = .Some(slice_to_str(bytes, sub_start, pos)?)
+        }
+        skip_scim_ws(bytes, mut pos)
+        if pos != bytes.len() {
+            fail LdapScimError.InvalidScimPath { at: pos }
+        }
+        return .ValueFilter { attr_path, filter: Box.new(move sub_f), sub_attr }
+    }
+    skip_scim_ws(bytes, mut pos)
+    if pos != bytes.len() {
+        fail LdapScimError.InvalidScimPath { at: pos }
+    }
+    .Attr(move attr_path)
+}
+
+priv fn peek_keyword_ci(bytes: [u8], pos: u64, kw: str) -> bool {
+    let kw_bs: [u8] = kw
+    let klen: u64 = kw_bs.len()
+    if pos + klen > bytes.len() {
+        return false
+    }
+    if !bytes_eq_ascii_ci(bytes[pos..(pos + klen)], kw_bs) {
+        return false
+    }
+    // Must end at a delimiter (whitespace, `(`, `)`, `[`, `]`, or EOF)
+    if pos + klen == bytes.len() {
+        return true
+    }
+    let nxt: u8 = bytes[pos + klen]
+    is_scim_ws(nxt) || nxt == '(' || nxt == ')' || nxt == '[' || nxt == ']'
+}
+
+priv fn parse_scim_or(
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    in_value_path: bool,
+) -> ScimFilter fails { LdapScimError } {
+    if depth > max_depth {
+        fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+    }
+    let left: ScimFilter = parse_scim_and(bytes, mut pos, depth, max_depth, in_value_path)?
+    let chain: u64 = 0u64
+    while true {
+        let save: u64 = pos
+        skip_scim_ws(bytes, mut pos)
+        if peek_keyword_ci(bytes, pos, "or") {
+            let after_or: u64 = pos + 2u64
+            if after_or >= bytes.len() || (!is_scim_ws(bytes[after_or]) && bytes[after_or] != '(') {
+                pos = save
+                break
+            }
+            chain += 1u64
+            if depth + chain > max_depth {
+                fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+            }
+            pos = after_or
+            skip_scim_ws(bytes, mut pos)
+            let right: ScimFilter = parse_scim_and(bytes, mut pos, depth + chain, max_depth, in_value_path)?
+            left = .Or { left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            pos = save
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_scim_and(
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    in_value_path: bool,
+) -> ScimFilter fails { LdapScimError } {
+    if depth > max_depth {
+        fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+    }
+    let left: ScimFilter = parse_scim_not(bytes, mut pos, depth, max_depth, in_value_path)?
+    let chain: u64 = 0u64
+    while true {
+        let save: u64 = pos
+        skip_scim_ws(bytes, mut pos)
+        if peek_keyword_ci(bytes, pos, "and") {
+            let after_and: u64 = pos + 3u64
+            if after_and >= bytes.len() || (!is_scim_ws(bytes[after_and]) && bytes[after_and] != '(') {
+                pos = save
+                break
+            }
+            chain += 1u64
+            if depth + chain > max_depth {
+                fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+            }
+            pos = after_and
+            skip_scim_ws(bytes, mut pos)
+            let right: ScimFilter = parse_scim_not(bytes, mut pos, depth + chain, max_depth, in_value_path)?
+            left = .And { left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            pos = save
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_scim_not(
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    in_value_path: bool,
+) -> ScimFilter fails { LdapScimError } {
+    if depth > max_depth {
+        fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+    }
+    skip_scim_ws(bytes, mut pos)
+    if peek_keyword_ci(bytes, pos, "not") {
+        let after_not: u64 = pos + 3u64
+        let probe: u64 = after_not
+        skip_scim_ws(bytes, mut probe)
+        // Treat `not` as unary operator unless immediately followed by a comparison operator / `pr`
+        // (which would mean an attribute literally named `not`).
+        let is_attr_not: bool = probe < bytes.len()
+            && after_not < bytes.len()
+            && is_scim_ws(bytes[after_not])
+            && is_compare_or_pr_keyword_at(bytes, probe)
+        if !is_attr_not && probe < bytes.len() && (bytes[probe] == '(' || is_scim_ws(bytes[after_not])) {
+            if depth + 1u64 > max_depth {
+                fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+            }
+            pos = probe
+            let inner: ScimFilter = parse_scim_not(bytes, mut pos, depth + 1u64, max_depth, in_value_path)?
+            return .Not(Box.new(move inner))
+        }
+    }
+    parse_scim_primary(bytes, mut pos, depth, max_depth, in_value_path)?
+}
+
+priv fn is_compare_or_pr_keyword_at(bytes: [u8], pos: u64) -> bool {
+    peek_keyword_ci(bytes, pos, "pr")
+        || peek_keyword_ci(bytes, pos, "eq")
+        || peek_keyword_ci(bytes, pos, "ne")
+        || peek_keyword_ci(bytes, pos, "co")
+        || peek_keyword_ci(bytes, pos, "sw")
+        || peek_keyword_ci(bytes, pos, "ew")
+        || peek_keyword_ci(bytes, pos, "gt")
+        || peek_keyword_ci(bytes, pos, "ge")
+        || peek_keyword_ci(bytes, pos, "lt")
+        || peek_keyword_ci(bytes, pos, "le")
+}
+
+priv fn parse_scim_primary(
+    bytes: [u8],
+    mut pos: u64,
+    depth: u64,
+    max_depth: u64,
+    in_value_path: bool,
+) -> ScimFilter fails { LdapScimError } {
+    if depth > max_depth {
+        fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+    }
+    skip_scim_ws(bytes, mut pos)
+    if pos >= bytes.len() {
+        fail LdapScimError.InvalidScimFilter { at: pos }
+    }
+
+    // Parenthesized sub-expression `(...)`
+    if bytes[pos] == '(' {
+        if depth + 1u64 > max_depth {
+            fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+        }
+        pos += 1u64
+        let inner: ScimFilter = parse_scim_or(bytes, mut pos, depth + 1u64, max_depth, in_value_path)?
+        skip_scim_ws(bytes, mut pos)
+        if pos >= bytes.len() || bytes[pos] != ')' {
+            fail LdapScimError.InvalidScimFilter { at: pos }
+        }
+        pos += 1u64
+        return inner
+    }
+
+    // Otherwise `attrPath` followed by `[valFilter]` (valuePath) OR `SP "pr"` OR `SP compareOp SP compValue`
+    let attr_path: ScimAttrPath = parse_scim_attr_path_at(bytes, mut pos, false)?
+
+    if pos < bytes.len() && bytes[pos] == '[' {
+        if in_value_path {
+            // RFC 7644 §3.4.2.2 forbids nested `valuePath` inside `valFilter`
+            fail LdapScimError.InvalidScimFilter { at: pos }
+        }
+        if depth + 1u64 > max_depth {
+            fail LdapScimError.MaxDepthExceeded { limit: max_depth }
+        }
+        pos += 1u64
+        let sub: ScimFilter = parse_scim_or(bytes, mut pos, depth + 1u64, max_depth, true)?
+        skip_scim_ws(bytes, mut pos)
+        if pos >= bytes.len() || bytes[pos] != ']' {
+            fail LdapScimError.InvalidScimFilter { at: pos }
+        }
+        pos += 1u64
+        return .ValuePath { attr_path, sub_filter: Box.new(move sub) }
+    }
+
+    // Must have at least one whitespace before operator
+    if pos >= bytes.len() || !is_scim_ws(bytes[pos]) {
+        fail LdapScimError.InvalidScimFilter { at: pos }
+    }
+    skip_scim_ws(bytes, mut pos)
+
+    let op_start: u64 = pos
+    while pos < bytes.len() && is_ascii_alpha(bytes[pos]) {
+        pos += 1u64
+    }
+    let op_bytes: [u8] = bytes[op_start..pos]
+
+    if bytes_eq_ascii_ci(op_bytes, "pr") {
+        // Ensure `pr` ends at a valid delimiter
+        if pos < bytes.len() && !is_scim_ws(bytes[pos]) && bytes[pos] != ')' && bytes[pos] != ']' {
+            fail LdapScimError.InvalidScimFilter { at: pos }
+        }
+        return .Present(move attr_path)
+    }
+
+    let op: ScimCompareOp = if bytes_eq_ascii_ci(op_bytes, "eq") {
+        .Eq
+    } else if bytes_eq_ascii_ci(op_bytes, "ne") {
+        .Ne
+    } else if bytes_eq_ascii_ci(op_bytes, "co") {
+        .Co
+    } else if bytes_eq_ascii_ci(op_bytes, "sw") {
+        .Sw
+    } else if bytes_eq_ascii_ci(op_bytes, "ew") {
+        .Ew
+    } else if bytes_eq_ascii_ci(op_bytes, "gt") {
+        .Gt
+    } else if bytes_eq_ascii_ci(op_bytes, "ge") {
+        .Ge
+    } else if bytes_eq_ascii_ci(op_bytes, "lt") {
+        .Lt
+    } else if bytes_eq_ascii_ci(op_bytes, "le") {
+        .Le
+    } else {
+        fail LdapScimError.InvalidScimFilter { at: op_start }
+    }
+
+    // Require whitespace between compareOp and compValue
+    if pos >= bytes.len() || !is_scim_ws(bytes[pos]) {
+        fail LdapScimError.InvalidScimFilter { at: pos }
+    }
+    skip_scim_ws(bytes, mut pos)
+
+    let val: ScimValue = parse_scim_comp_value(bytes, mut pos)?
+    .Compare { path: move attr_path, op, value: move val }
+}
+
+priv fn is_valid_scim_attr_name(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    if !is_ascii_alpha(bytes[start]) { return false }
+    for i in (start + 1u64)..end {
+        if !is_scim_namechar(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn is_scim_path_char(b: u8) -> bool {
+    is_scim_namechar(b) || b == '.' || b == ':' || b == '/'
+}
+
+priv fn parse_scim_attr_path_at(bytes: [u8], mut pos: u64, is_patch_path: bool) -> ScimAttrPath fails { LdapScimError } {
+    let start: u64 = pos
+    while pos < bytes.len() && is_scim_path_char(bytes[pos]) {
+        pos += 1u64
+    }
+    let end: u64 = pos
+    if start == end {
+        if is_patch_path {
+            fail LdapScimError.InvalidScimPath { at: start }
+        } else {
+            fail LdapScimError.InvalidScimFilter { at: start }
+        }
+    }
+
+    // Locate last `:` for optional `[URI ":"]` prefix
+    let last_colon: Option<u64> = .None
+    for i in start..end {
+        if bytes[i] == ':' {
+            last_colon = .Some(i)
+        }
+    }
+
+    let schema_uri: Option<str> = .None
+    let name_start: u64 = start
+    if last_colon is .Some(ci) {
+        if ci == start || !is_ascii_alpha(bytes[start]) || ci + 1u64 >= end {
+            if is_patch_path {
+                fail LdapScimError.InvalidScimPath { at: start }
+            } else {
+                fail LdapScimError.InvalidScimFilter { at: start }
+            }
+        }
+        schema_uri = .Some(slice_to_str(bytes, start, ci)?)
+        name_start = ci + 1u64
+    }
+
+    // Split `ATTRNAME *1("." ATTRNAME)`
+    let dot: Option<u64> = .None
+    for i in name_start..end {
+        if bytes[i] == '.' {
+            if dot.is_some() {
+                // More than one sub-attribute level is invalid per RFC 7644 (`*1subAttr`)
+                if is_patch_path {
+                    fail LdapScimError.InvalidScimPath { at: i }
+                } else {
+                    fail LdapScimError.InvalidScimFilter { at: i }
+                }
+            }
+            dot = .Some(i)
+        }
+    }
+
+    match dot {
+        .None => {
+            if !is_valid_scim_attr_name(bytes, name_start, end) {
+                if is_patch_path {
+                    fail LdapScimError.InvalidScimPath { at: name_start }
+                } else {
+                    fail LdapScimError.InvalidScimFilter { at: name_start }
+                }
+            }
+            let attr_name: str = slice_to_str(bytes, name_start, end)?
+            ScimAttrPath { schema_uri, attr_name, sub_attr: .None }
+        },
+        .Some(di) => {
+            if !is_valid_scim_attr_name(bytes, name_start, di) || !is_valid_scim_attr_name(bytes, di + 1u64, end) {
+                if is_patch_path {
+                    fail LdapScimError.InvalidScimPath { at: name_start }
+                } else {
+                    fail LdapScimError.InvalidScimFilter { at: name_start }
+                }
+            }
+            let attr_name: str = slice_to_str(bytes, name_start, di)?
+            let sub_attr: str = slice_to_str(bytes, di + 1u64, end)?
+            ScimAttrPath { schema_uri, attr_name, sub_attr: .Some(sub_attr) }
+        },
+    }
+}
+
+priv fn parse_scim_comp_value(bytes: [u8], mut pos: u64) -> ScimValue fails { LdapScimError } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail LdapScimError.InvalidScimFilter { at: pos }
+    }
+    let c: u8 = bytes[pos]
+
+    // JSON String literal
+    if c == '"' {
+        let start: u64 = pos
+        pos += 1u64
+        let escaped: bool = false
+        let closed: bool = false
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if escaped {
+                escaped = false
+                pos += 1u64
+            } else if b == '\\' {
+                escaped = true
+                pos += 1u64
+            } else if b == '"' {
+                pos += 1u64
+                closed = true
+                break
+            } else {
+                pos += 1u64
+            }
+        }
+        if !closed {
+            fail LdapScimError.InvalidScimFilter { at: start }
+        }
+        let decoded: str = try {
+            std.json.decode_bytes<str>(bytes[start..pos])?
+        } catch {
+            std.json.Bad { at, .. } => fail LdapScimError.InvalidScimFilter { at: start + at },
+        }
+        return .Str(decoded)
+    }
+
+    // JSON Number literal
+    if c == '-' || is_ascii_digit(c) {
+        let start: u64 = pos
+        while pos < n {
+            let b: u8 = bytes[pos]
+            if is_ascii_digit(b) || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        let num: std.json.Number = try {
+            std.json.decode_bytes<std.json.Number>(bytes[start..pos])?
+        } catch {
+            std.json.Bad { at, .. } => fail LdapScimError.InvalidScimFilter { at: start + at },
+        }
+        return .Number(num)
+    }
+
+    // JSON boolean / null literals (case-sensitive per RFC 8259 / RFC 7159)
+    if pos + 4u64 <= n && (bytes_cmp_exact(bytes[pos..(pos + 4u64)], "true") is .Equal) && is_comp_value_end(bytes, pos + 4u64) {
+        pos += 4u64
+        return .Bool(true)
+    }
+    if pos + 5u64 <= n && (bytes_cmp_exact(bytes[pos..(pos + 5u64)], "false") is .Equal) && is_comp_value_end(bytes, pos + 5u64) {
+        pos += 5u64
+        return .Bool(false)
+    }
+    if pos + 4u64 <= n && (bytes_cmp_exact(bytes[pos..(pos + 4u64)], "null") is .Equal) && is_comp_value_end(bytes, pos + 4u64) {
+        pos += 4u64
+        return .Null
+    }
+
+    fail LdapScimError.InvalidScimFilter { at: pos }
+}
+
+priv fn is_comp_value_end(bytes: [u8], pos: u64) -> bool {
+    if pos >= bytes.len() { return true }
+    let b: u8 = bytes[pos]
+    is_scim_ws(b) || b == ')' || b == ']'
+}
+
+// --- SCIM 2.0 Filter Evaluator over `std.json.Value` (RFC 7644 §3.4.2.2) ---
+
+/// Evaluates an RFC 7644 §3.4.2.2 `ScimFilter` against a JSON resource (`std.json.Value`).
+///
+/// Conformance highlights:
+/// - Attribute name lookup is case-insensitive ASCII (RFC 7643 §2.1).
+/// - Schema URI extension lookup resolves nested `resource[schema_uri]` objects and falls back
+///   to top-level core attributes for core schemas (e.g. `urn:ietf:params:scim:schemas:core:2.0:User`).
+/// - String comparisons (`eq`, `ne`, `co`, `sw`, `ew`, `gt`, `ge`, `lt`, `le`) are ASCII case-insensitive.
+/// - Multi-valued JSON arrays match if any element satisfies the predicate (and `valuePath`
+///   evaluates `sub_filter` against each element of the target array).
+pub fn eval_scim_filter(filter: ScimFilter, resource: std.json.Value) -> bool {
+    eval_scim_filter_depth(filter, resource, 0u64)
+}
+
+priv fn eval_scim_filter_depth(filter: ScimFilter, resource: std.json.Value, depth: u64) -> bool {
+    if depth > DEFAULT_MAX_DEPTH {
+        return false
+    }
+    match filter {
+        .And { left, right } => {
+            eval_scim_filter_depth(left.view(), resource, depth + 1u64)
+                && eval_scim_filter_depth(right.view(), resource, depth + 1u64)
+        },
+        .Or { left, right } => {
+            eval_scim_filter_depth(left.view(), resource, depth + 1u64)
+                || eval_scim_filter_depth(right.view(), resource, depth + 1u64)
+        },
+        .Not(inner) => !eval_scim_filter_depth(inner.view(), resource, depth + 1u64),
+        .Present(path) => {
+            let vals: Vec<std.json.Value> = resolve_scim_attr_values(resource, path)
+            for i in 0u64..vals.len() {
+                if scim_value_is_present(vals[i]) {
+                    return true
+                }
+            }
+            false
+        },
+        .Compare { path, op, value } => {
+            let vals: Vec<std.json.Value> = resolve_scim_attr_values(resource, path)
+            eval_scim_compare_values(vals, op, value)
+        },
+        .ValuePath { attr_path, sub_filter } => {
+            let vals: Vec<std.json.Value> = resolve_scim_attr_values(resource, attr_path)
+            for i in 0u64..vals.len() {
+                match vals[i] {
+                    .List { items } => {
+                        for j in 0u64..items.len() {
+                            if eval_scim_filter_depth(sub_filter.view(), items.get(j), depth + 1u64) {
+                                return true
+                            }
+                        }
+                    },
+                    .Object { .. } => {
+                        if eval_scim_filter_depth(sub_filter.view(), vals[i], depth + 1u64) {
+                            return true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn scim_value_is_present(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { .. } => true,
+        .Number { .. } => true,
+        .Str { value } => value.len() > 0u64,
+        .List { items } => items.len() > 0u64,
+        .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0u64,
+    }
+}
+
+/// Case-insensitive JSON object member lookup (last matching key wins).
+priv fn json_obj_get_ci(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            loop (i: u64 = n) {
+                if i == 0u64 { break .None }
+                else if str_eq_ascii_ci(keys.get(i - 1u64), key) { break .Some(values.get(i - 1u64)) }
+                else { continue(i - 1u64) }
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn resolve_scim_attr_values(resource: std.json.Value, path: ScimAttrPath) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let base_val: Option<std.json.Value> = match path.schema_uri {
+        .Some(uri) => {
+            // 1. Extension object nested directly under `resource[uri]`
+            match json_obj_get_ci(resource, uri) {
+                .Some(ext_obj) => match json_obj_get_ci(ext_obj, path.attr_name) {
+                    .Some(found) => .Some(found.to_owned()),
+                    .None => .None,
+                },
+                .None => {
+                    // 2. Fallback to top-level attribute for core schema URIs (e.g. `:core:2.0:User`)
+                    if is_core_schema_uri(uri, resource) {
+                        match json_obj_get_ci(resource, path.attr_name) {
+                            .Some(found) => .Some(found.to_owned()),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                },
+            }
+        },
+        .None => match json_obj_get_ci(resource, path.attr_name) {
+            .Some(found) => .Some(found.to_owned()),
+            .None => .None,
+        },
+    }
+
+    let .Some(val) = base_val else { return out }
+
+    match path.sub_attr {
+        .None => {
+            out.push(move val)
+        },
+        .Some(sub) => {
+            match val {
+                .Object { .. } => {
+                    if json_obj_get_ci(val, sub) is .Some(sv) {
+                        out.push(sv.to_owned())
+                    }
+                },
+                .List { items } => {
+                    // Multi-valued complex attribute traversal (e.g. `emails.value co "@example.com"`)
+                    for i in 0u64..items.len() {
+                        if json_obj_get_ci(items.get(i), sub) is .Some(sv) {
+                            out.push(sv.to_owned())
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+    out
+}
+
+priv fn is_core_schema_uri(uri: str, resource: std.json.Value) -> bool {
+    let bs: [u8] = uri
+    if bytes_find_from_ascii_ci(bs, ":schemas:core:", 0u64).is_some() {
+        return true
+    }
+    // Also check if `resource.schemas` lists `uri` while no nested extension object exists
+    if json_obj_get_ci(resource, "schemas") is .Some(sv) {
+        if sv is .List { items } {
+            for i in 0u64..items.len() {
+                if items.get(i) is .Str { value } {
+                    if str_eq_ascii_ci(value, uri) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn eval_scim_compare_values(vals: Vec<std.json.Value>, op: ScimCompareOp, target: ScimValue) -> bool {
+    // Flatten top-level JSON arrays for multi-valued attribute comparison (RFC 7644 §3.4.2.2)
+    let scalars: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0u64..vals.len() {
+        match vals[i] {
+            .List { items } => {
+                for j in 0u64..items.len() {
+                    scalars.push(items.get(j).clone())
+                }
+            },
+            _ => scalars.push(vals[i].clone()),
+        }
+    }
+
+    if scalars.len() == 0u64 {
+        return match op {
+            .Eq => target is .Null,
+            .Ne => !(target is .Null),
+            _ => false,
+        }
+    }
+
+    if op is .Ne {
+        // Multi-valued `ne`: true iff NO element equals `target`
+        for i in 0u64..scalars.len() {
+            if scim_scalar_eq(scalars[i], target) {
+                return false
+            }
+        }
+        return true
+    }
+
+    for i in 0u64..scalars.len() {
+        if scim_scalar_compare(scalars[i], op, target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scim_scalar_eq(a: std.json.Value, b: ScimValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: ba }, .Bool(bb)) => ba == bb,
+        (.Str { value: sa }, .Str(sb)) => str_eq_ascii_ci(sa, sb),
+        (.Number { value: na }, .Number(nb)) => scim_num_cmp(na, nb) is .Some(.Equal),
+        _ => false,
+    }
+}
+
+priv fn scim_scalar_compare(a: std.json.Value, op: ScimCompareOp, b: ScimValue) -> bool {
+    match op {
+        .Eq => scim_scalar_eq(a, b),
+        .Ne => !scim_scalar_eq(a, b),
+        .Co => match (a, b) {
+            (.Str { value: sa }, .Str(sb)) => bytes_find_from_ascii_ci(sa, sb, 0u64).is_some(),
+            _ => false,
+        },
+        .Sw => match (a, b) {
+            (.Str { value: sa }, .Str(sb)) => bytes_starts_with_ascii_ci(sa, sb),
+            _ => false,
+        },
+        .Ew => match (a, b) {
+            (.Str { value: sa }, .Str(sb)) => bytes_ends_with_ascii_ci(sa, sb),
+            _ => false,
+        },
+        .Gt | .Ge | .Lt | .Le => {
+            let ord_opt: Option<Ordering> = match (a, b) {
+                (.Number { value: na }, .Number(nb)) => scim_num_cmp(na, nb),
+                (.Str { value: sa }, .Str(sb)) => .Some(bytes_cmp_ascii_ci(sa, sb)),
+                _ => .None,
+            }
+            match ord_opt {
+                .None => false,
+                .Some(ord) => match op {
+                    .Gt => ord is .Greater,
+                    .Ge => ord is .Greater | .Equal,
+                    .Lt => ord is .Less,
+                    .Le => ord is .Less | .Equal,
+                    _ => false,
+                },
+            }
+        },
+    }
+}
+
+priv fn scim_num_cmp(a: std.json.Number, b: std.json.Number) -> Option<Ordering> {
+    // Fast exact path when both parse as i64
+    let ia: Option<i64> = try { .Some(std.json.decode<i64>(a.text)?) } catch { std.json.Bad { .. } => .None }
+    let ib: Option<i64> = try { .Some(std.json.decode<i64>(b.text)?) } catch { std.json.Bad { .. } => .None }
+    match (ia, ib) {
+        (.Some(xa), .Some(xb)) => {
+            return if xa < xb { .Some(.Less) } else if xa > xb { .Some(.Greater) } else { .Some(.Equal) }
+        },
+        _ => {},
+    }
+    let fa: Option<f64> = try { .Some(std.json.decode<f64>(a.text)?) } catch { std.json.Bad { .. } => .None }
+    let fb: Option<f64> = try { .Some(std.json.decode<f64>(b.text)?) } catch { std.json.Bad { .. } => .None }
+    match (fa, fb) {
+        (.Some(xa), .Some(xb)) => {
+            if !std.f64.is_finite(xa) || !std.f64.is_finite(xb) {
+                .None
+            } else if xa < xb {
+                .Some(.Less)
+            } else if xa > xb {
+                .Some(.Greater)
+            } else {
+                .Some(.Equal)
+            }
+        },
+        _ => .None,
+    }
+}
+
+// --- SCIM 2.0 PatchOp JSON Parsing & Engine (RFC 7644 §3.5.2) ---
+
+/// Parses a single SCIM 2.0 PatchOp JSON object `{"op": "...", "path": "...", "value": ...}`.
+pub fn parse_scim_patch_op(v: std.json.Value) -> PatchOperation fails { LdapScimError } {
+    if !v.is_object() {
+        fail LdapScimError.InvalidPatchOp
+    }
+    let .Some(op_val) = json_obj_get_ci(v, "op") else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    let .Some(op_str) = op_val.as_str_view() else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    let op: PatchOpKind = if str_eq_ascii_ci(op_str, "add") {
+        .Add
+    } else if str_eq_ascii_ci(op_str, "remove") {
+        .Remove
+    } else if str_eq_ascii_ci(op_str, "replace") {
+        .Replace
+    } else {
+        fail LdapScimError.InvalidPatchOp
+    }
+
+    let path: Option<ScimPath> = match json_obj_get_ci(v, "path") {
+        .None => .None,
+        .Some(pv) => {
+            if pv.is_null() {
+                .None
+            } else if pv.as_str_view() is .Some(ps) {
+                if ps.len() == 0u64 { .None } else { .Some(parse_scim_path(ps)?) }
+            } else {
+                fail LdapScimError.InvalidPatchOp
+            }
+        },
+    }
+
+    let value: Option<std.json.Value> = match json_obj_get_ci(v, "value") {
+        .Some(vv) => .Some(vv.to_owned()),
+        .None => .None,
+    }
+
+    PatchOperation { op, path, value }
+}
+
+/// Parses a complete RFC 7644 §3.5.2 `PatchOp` JSON request document:
+/// `{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[...]}`.
+pub fn parse_scim_patch_request(json_text: str) -> Vec<PatchOperation> fails { LdapScimError } {
+    let doc: std.json.Value = try {
+        std.json.Value.parse(json_text)?
+    } catch {
+        std.json.Bad { at, .. } => fail LdapScimError.InvalidJson { at },
+    }
+    if !doc.is_object() {
+        fail LdapScimError.InvalidPatchOp
+    }
+    let .Some(ops_val) = json_obj_get_ci(doc, "Operations") else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    match ops_val {
+        .List { items } => {
+            let out: Vec<PatchOperation> = Vec.with_capacity<PatchOperation>(items.len())
+            for i in 0u64..items.len() {
+                out.push(parse_scim_patch_op(items.get(i))?)
+            }
+            out
+        },
+        _ => fail LdapScimError.InvalidPatchOp,
+    }
+}
+
+/// Applies a slice of RFC 7644 §3.5.2 `PatchOperation`s sequentially to `resource`,
+/// returning the patched `std.json.Value`. Leaves the caller's original `resource` unmodified.
+pub fn apply_scim_patch(resource: std.json.Value, ops: [PatchOperation]) -> std.json.Value fails { LdapScimError } {
+    if !resource.is_object() {
+        fail LdapScimError.InvalidPatchTarget
+    }
+    let cur: std.json.Value = resource.clone()
+    for i in 0u64..ops.len() {
+        cur = apply_scim_patch_op(cur, ops[i])?
+    }
+    cur
+}
+
+/// Applies a single RFC 7644 §3.5.2 `PatchOperation` to `resource`, returning the updated JSON object.
+pub fn apply_scim_patch_op(resource: std.json.Value, op: PatchOperation) -> std.json.Value fails { LdapScimError } {
+    if !resource.is_object() {
+        fail LdapScimError.InvalidPatchTarget
+    }
+    match op.op {
+        .Add => apply_patch_add(resource, op.path, op.value)?,
+        .Remove => apply_patch_remove(resource, op.path, op.value)?,
+        .Replace => apply_patch_replace(resource, op.path, op.value)?,
+    }
+}
+
+// --- PatchOp Internal Implementations (§3.5.2.1 Add, §3.5.2.2 Remove, §3.5.2.3 Replace) ---
+
+priv fn apply_patch_add(
+    resource: std.json.Value,
+    path: Option<ScimPath>,
+    value: Option<std.json.Value>,
+) -> std.json.Value fails { LdapScimError } {
+    let .Some(val) = value else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    match path {
+        .None => {
+            // RFC 7644 §3.5.2.1: path omitted -> value MUST be a JSON object
+            match val {
+                .Object { keys, values } => {
+                    let cur: std.json.Value = resource.clone()
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0u64..n {
+                        cur = apply_pathless_member(cur, keys.get(i), values.get(i), false)?
+                    }
+                    cur
+                },
+                _ => fail LdapScimError.InvalidPatchOp,
+            }
+        },
+        .Some(.Attr(ap)) => {
+            apply_attr_mutation(resource, ap, val, false)?
+        },
+        .Some(.ValueFilter { attr_path, filter, sub_attr }) => {
+            apply_value_filter_add_or_replace(resource, attr_path, filter.view(), sub_attr, val, false)?
+        },
+    }
+}
+
+priv fn apply_patch_replace(
+    resource: std.json.Value,
+    path: Option<ScimPath>,
+    value: Option<std.json.Value>,
+) -> std.json.Value fails { LdapScimError } {
+    let .Some(val) = value else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    match path {
+        .None => {
+            // RFC 7644 §3.5.2.3: path omitted -> value MUST be a JSON object
+            match val {
+                .Object { keys, values } => {
+                    let cur: std.json.Value = resource.clone()
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0u64..n {
+                        cur = apply_pathless_member(cur, keys.get(i), values.get(i), true)?
+                    }
+                    cur
+                },
+                _ => fail LdapScimError.InvalidPatchOp,
+            }
+        },
+        .Some(.Attr(ap)) => {
+            apply_attr_mutation(resource, ap, val, true)?
+        },
+        .Some(.ValueFilter { attr_path, filter, sub_attr }) => {
+            apply_value_filter_add_or_replace(resource, attr_path, filter.view(), sub_attr, val, true)?
+        },
+    }
+}
+
+priv fn apply_patch_remove(
+    resource: std.json.Value,
+    path: Option<ScimPath>,
+    value: Option<std.json.Value>,
+) -> std.json.Value fails { LdapScimError } {
+    // RFC 7644 §3.5.2.2: `path` is REQUIRED for `remove` (`noTarget` otherwise)
+    let .Some(p) = path else {
+        fail LdapScimError.InvalidPatchOp
+    }
+    match p {
+        .Attr(ap) => {
+            apply_attr_remove(resource, ap, value)?
+        },
+        .ValueFilter { attr_path, filter, sub_attr } => {
+            apply_value_filter_remove(resource, attr_path, filter.view(), sub_attr)?
+        },
+    }
+}
+
+/// Applies one member `(key, val)` from a pathless `add` (`is_replace = false`) or
+/// `replace` (`is_replace = true`) object payload.
+priv fn apply_pathless_member(
+    resource: std.json.Value,
+    key: str,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value fails { LdapScimError } {
+    // Extension schema URN container key (e.g. `"urn:ietf:params:scim:schemas:extension:enterprise:2.0:User": { ... }`)
+    if val.is_object()
+        && bytes_starts_with_ascii_ci(key, "urn:")
+        && (json_obj_get_ci(resource, key).is_some() || is_extension_urn_key(key, resource))
+    {
+        let merged: std.json.Value = match json_obj_get_ci(resource, key) {
+            .Some(existing) => merge_add_or_replace(existing, val, is_replace),
+            .None => val.clone(),
+        }
+        return json_obj_set_ci(resource, key, merged)
+    }
+
+    // Dotted or URN-qualified attribute path inside the key (e.g. `"name.familyName"` or `"urn:...:User:department"`)
+    let kbs: [u8] = key
+    let has_path_syntax: bool = for i in 0u64..kbs.len() {
+        if kbs[i] == '.' || kbs[i] == ':' || kbs[i] == '[' {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_path_syntax {
+        let parsed: ScimPath = parse_scim_path(key)?
+        return match parsed {
+            .Attr(ap) => apply_attr_mutation(resource, ap, val, is_replace)?,
+            .ValueFilter { attr_path, filter, sub_attr } => {
+                apply_value_filter_add_or_replace(resource, attr_path, filter.view(), sub_attr, val, is_replace)?
+            },
+        }
+    }
+
+    // Direct top-level attribute
+    let next_val: std.json.Value = match json_obj_get_ci(resource, key) {
+        .Some(existing) => merge_add_or_replace(existing, val, is_replace),
+        .None => val.clone(),
+    }
+    json_obj_set_ci(resource, key, next_val)
+}
+
+priv fn is_extension_urn_key(key: str, resource: std.json.Value) -> bool {
+    if is_core_schema_uri(key, resource) {
+        return true
+    }
+    // Check if `key` is listed in `schemas` or looks like a schema URN without `:attr` suffix
+    if json_obj_get_ci(resource, "schemas") is .Some(sv) {
+        if sv is .List { items } {
+            for i in 0u64..items.len() {
+                if items.get(i) is .Str { value } {
+                    if str_eq_ascii_ci(value, key) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    // Heuristic for newly introduced extension URN object: `urn:...:2.0:Resource` (no `.` after last `:`)
+    bytes_find_from_ascii_ci(key, ":schemas:extension:", 0u64).is_some()
+        && count_colons_after_extension(key) <= 2u64
+}
+
+priv fn count_colons_after_extension(key: str) -> u64 {
+    let bs: [u8] = key
+    match bytes_find_from_ascii_ci(bs, ":schemas:extension:", 0u64) {
+        .None => 99u64,
+        .Some(pos) => {
+            let count: u64 = 0u64
+            for i in (pos + 19u64)..bs.len() {
+                if bs[i] == ':' { count += 1u64 }
+            }
+            count
+        },
+    }
+}
+
+/// Applies `add` (`is_replace == false`) or `replace` (`is_replace == true`) to an `ScimAttrPath`.
+priv fn apply_attr_mutation(
+    resource: std.json.Value,
+    ap: ScimAttrPath,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value fails { LdapScimError } {
+    if ap.schema_uri is .Some(uri) {
+        if !is_core_schema_uri(uri, resource) || json_obj_get_ci(resource, uri).is_some() {
+            let ext_obj: std.json.Value = match json_obj_get_ci(resource, uri) {
+                .Some(existing) => {
+                    if !existing.is_object() { fail LdapScimError.InvalidPatchTarget }
+                    existing.to_owned()
+                },
+                .None => json_empty_object(),
+            }
+            let updated_ext: std.json.Value = apply_local_attr_mutation(ext_obj, ap.attr_name, ap.sub_attr, val, is_replace)?
+            return json_obj_set_ci(resource, uri, updated_ext)
+        }
+    }
+    apply_local_attr_mutation(resource, ap.attr_name, ap.sub_attr, val, is_replace)?
+}
+
+priv fn apply_local_attr_mutation(
+    container: std.json.Value,
+    attr_name: str,
+    sub_attr: Option<str>,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value fails { LdapScimError } {
+    match sub_attr {
+        .None => {
+            let next_val: std.json.Value = match json_obj_get_ci(container, attr_name) {
+                .Some(existing) => merge_add_or_replace(existing, val, is_replace),
+                .None => val.clone(),
+            }
+            json_obj_set_ci(container, attr_name, next_val)
+        },
+        .Some(sub) => {
+            let child_obj: std.json.Value = match json_obj_get_ci(container, attr_name) {
+                .Some(existing) => {
+                    if !existing.is_object() { fail LdapScimError.InvalidPatchTarget }
+                    existing.to_owned()
+                },
+                .None => json_empty_object(),
+            }
+            let next_sub: std.json.Value = match json_obj_get_ci(child_obj, sub) {
+                .Some(ex_sub) => merge_add_or_replace(ex_sub, val, is_replace),
+                .None => val.clone(),
+            }
+            let updated_child: std.json.Value = json_obj_set_ci(child_obj, sub, next_sub)
+            json_obj_set_ci(container, attr_name, updated_child)
+        },
+    }
+}
+
+/// Applies `remove` to an `ScimAttrPath` (optionally removing specific list items if `rm_val` is provided).
+priv fn apply_attr_remove(
+    resource: std.json.Value,
+    ap: ScimAttrPath,
+    rm_val: Option<std.json.Value>,
+) -> std.json.Value fails { LdapScimError } {
+    if ap.schema_uri is .Some(uri) {
+        if json_obj_get_ci(resource, uri) is .Some(existing) {
+            if !existing.is_object() { fail LdapScimError.InvalidPatchTarget }
+            let updated_ext: std.json.Value = apply_local_attr_remove(existing.to_owned(), ap.attr_name, ap.sub_attr, rm_val)
+            return json_obj_set_ci(resource, uri, updated_ext)
+        }
+        if !is_core_schema_uri(uri, resource) {
+            // Extension not present -> removing is a no-op
+            return resource.clone()
+        }
+    }
+    apply_local_attr_remove(resource, ap.attr_name, ap.sub_attr, rm_val)
+}
+
+priv fn apply_local_attr_remove(
+    container: std.json.Value,
+    attr_name: str,
+    sub_attr: Option<str>,
+    rm_val: Option<std.json.Value>,
+) -> std.json.Value {
+    match sub_attr {
+        .None => {
+            if rm_val is .Some(rv) {
+                if json_obj_get_ci(container, attr_name) is .Some(existing) {
+                    if existing is .List { items } {
+                        let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        for i in 0u64..items.len() {
+                            if !scim_list_remove_matches(items.get(i), rv) {
+                                kept.push(items.get(i).clone())
+                            }
+                        }
+                        return json_obj_set_ci(container, attr_name, .List { items: kept })
+                    }
+                }
+            }
+            json_obj_remove_ci(container, attr_name)
+        },
+        .Some(sub) => {
+            let .Some(existing) = json_obj_get_ci(container, attr_name) else {
+                return container.clone()
+            }
+            match existing {
+                .Object { .. } => {
+                    let updated: std.json.Value = json_obj_remove_ci(existing, sub)
+                    json_obj_set_ci(container, attr_name, updated)
+                },
+                .List { items } => {
+                    let next_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    for i in 0u64..items.len() {
+                        let elem: view std.json.Value = items.get(i)
+                        if elem.is_object() {
+                            next_items.push(json_obj_remove_ci(elem, sub))
+                        } else {
+                            next_items.push(elem.to_owned())
+                        }
+                    }
+                    json_obj_set_ci(container, attr_name, .List { items: next_items })
+                },
+                _ => container.clone(),
+            }
+        },
+    }
+}
+
+/// Applies `add` or `replace` on a valuePath filter (e.g. `emails[type eq "work"].value`).
+priv fn apply_value_filter_add_or_replace(
+    resource: std.json.Value,
+    attr_path: ScimAttrPath,
+    filter: ScimFilter,
+    sub_attr: Option<str>,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value fails { LdapScimError } {
+    if attr_path.schema_uri is .Some(uri) {
+        if !is_core_schema_uri(uri, resource) || json_obj_get_ci(resource, uri).is_some() {
+            let .Some(ext_obj) = json_obj_get_ci(resource, uri) else {
+                if is_replace { fail LdapScimError.PatchNoTarget } else { return resource.clone() }
+            }
+            if !ext_obj.is_object() { fail LdapScimError.InvalidPatchTarget }
+            let updated_ext: std.json.Value = apply_local_value_filter_mutation(
+                ext_obj, attr_path.attr_name, filter, sub_attr, val, is_replace
+            )?
+            return json_obj_set_ci(resource, uri, updated_ext)
+        }
+    }
+    apply_local_value_filter_mutation(resource, attr_path.attr_name, filter, sub_attr, val, is_replace)?
+}
+
+priv fn apply_local_value_filter_mutation(
+    container: std.json.Value,
+    attr_name: str,
+    filter: ScimFilter,
+    sub_attr: Option<str>,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value fails { LdapScimError } {
+    let .Some(existing) = json_obj_get_ci(container, attr_name) else {
+        if is_replace { fail LdapScimError.PatchNoTarget } else { return container.clone() }
+    }
+    match existing {
+        .List { items } => {
+            let matched_count: u64 = 0u64
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let elem: view std.json.Value = items.get(i)
+                if eval_scim_filter(filter, elem) {
+                    matched_count += 1u64
+                    match sub_attr {
+                        .Some(sub) => {
+                            if !elem.is_object() {
+                                fail LdapScimError.InvalidPatchTarget
+                            }
+                            match json_obj_get_ci(elem, sub) {
+                                .Some(ex_sub) => {
+                                    let next_sub: std.json.Value = merge_add_or_replace(ex_sub, val, is_replace)
+                                    out_items.push(json_obj_set_ci(elem, sub, next_sub))
+                                },
+                                .None => {
+                                    out_items.push(json_obj_set_ci(elem, sub, val))
+                                },
+                            }
+                        },
+                        .None => {
+                            out_items.push(merge_add_or_replace(elem, val, is_replace))
+                        },
+                    }
+                } else {
+                    out_items.push(elem.to_owned())
+                }
+            }
+            if is_replace && matched_count == 0u64 {
+                // RFC 7644 §3.5.2.3: replace with valuePath filter matching 0 records MUST fail `noTarget`
+                fail LdapScimError.PatchNoTarget
+            }
+            json_obj_set_ci(container, attr_name, .List { items: out_items })
+        },
+        _ => fail LdapScimError.InvalidPatchTarget,
+    }
+}
+
+/// Applies `remove` on a valuePath filter (e.g. `members[value eq "u1"]` or `emails[type eq "work"].primary`).
+priv fn apply_value_filter_remove(
+    resource: std.json.Value,
+    attr_path: ScimAttrPath,
+    filter: ScimFilter,
+    sub_attr: Option<str>,
+) -> std.json.Value fails { LdapScimError } {
+    if attr_path.schema_uri is .Some(uri) {
+        if json_obj_get_ci(resource, uri) is .Some(ext_obj) {
+            if !ext_obj.is_object() { fail LdapScimError.InvalidPatchTarget }
+            let updated_ext: std.json.Value = apply_local_value_filter_remove(ext_obj, attr_path.attr_name, filter, sub_attr)?
+            return json_obj_set_ci(resource, uri, updated_ext)
+        }
+        if !is_core_schema_uri(uri, resource) {
+            return resource.clone()
+        }
+    }
+    apply_local_value_filter_remove(resource, attr_path.attr_name, filter, sub_attr)?
+}
+
+priv fn apply_local_value_filter_remove(
+    container: std.json.Value,
+    attr_name: str,
+    filter: ScimFilter,
+    sub_attr: Option<str>,
+) -> std.json.Value fails { LdapScimError } {
+    let .Some(existing) = json_obj_get_ci(container, attr_name) else {
+        return container.clone()
+    }
+    match existing {
+        .List { items } => {
+            let out_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                let elem: view std.json.Value = items.get(i)
+                if eval_scim_filter(filter, elem) {
+                    match sub_attr {
+                        .None => {
+                            // Drop matched array element
+                        },
+                        .Some(sub) => {
+                            if elem.is_object() {
+                                out_items.push(json_obj_remove_ci(elem, sub))
+                            } else {
+                                out_items.push(elem.to_owned())
+                            }
+                        },
+                    }
+                } else {
+                    out_items.push(elem.to_owned())
+                }
+            }
+            json_obj_set_ci(container, attr_name, .List { items: out_items })
+        },
+        _ => fail LdapScimError.InvalidPatchTarget,
+    }
+}
+
+/// RFC 7644 §3.5.2.1 (`add`) & §3.5.2.3 (`replace`) value merging rules:
+/// - `add` on existing `List`: appends non-duplicate item(s).
+/// - `add` or `replace` on existing `Object` with `Object` payload: updates/adds specified
+///   sub-attributes while keeping unspecified sub-attributes intact.
+/// - Otherwise: replaces existing value with `val`.
+priv fn merge_add_or_replace(
+    existing: std.json.Value,
+    val: std.json.Value,
+    is_replace: bool,
+) -> std.json.Value {
+    if !is_replace {
+        if existing is .List { items } {
+            let merged: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..items.len() {
+                merged.push(items.get(i).clone())
+            }
+            match val {
+                .List { items: add_items } => {
+                    for i in 0u64..add_items.len() {
+                        let cand: view std.json.Value = add_items.get(i)
+                        if !buf_contains_json(merged, cand) {
+                            merged.push(cand.to_owned())
+                        }
+                    }
+                },
+                _ => {
+                    if !buf_contains_json(merged, val) {
+                        merged.push(val.clone())
+                    }
+                },
+            }
+            return .List { items: merged }
+        }
+    }
+
+    if existing.is_object() && val.is_object() {
+        match val {
+            .Object { keys, values } => {
+                let acc: std.json.Value = existing.clone()
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0u64..n {
+                    let k: view str = keys.get(i)
+                    let v: view std.json.Value = values.get(i)
+                    let next_v: std.json.Value = match json_obj_get_ci(acc, k) {
+                        .Some(ex_sub) => merge_add_or_replace(ex_sub, v, is_replace),
+                        .None => v.to_owned(),
+                    }
+                    acc = json_obj_set_ci(acc, k, next_v)
+                }
+                return acc
+            },
+            _ => {},
+        }
+    }
+
+    val.clone()
+}
+
+priv fn scim_list_remove_matches(elem: std.json.Value, rm_val: std.json.Value) -> bool {
+    match rm_val {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if json_value_eq_semantic(elem, items.get(i)) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => json_value_eq_semantic(elem, rm_val),
+    }
+}
+
+priv fn buf_contains_json(items: buf<std.json.Value>, needle: std.json.Value) -> bool {
+    for i in 0u64..items.len() {
+        if json_value_eq_semantic(items.get(i), needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_value_eq_semantic(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: ba }, .Bool { value: bb }) => ba == bb,
+        (.Str { value: sa }, .Str { value: sb }) => sa == sb,
+        (.Number { value: na }, .Number { value: nb }) => scim_num_cmp(na, nb) is .Some(.Equal),
+        (.List { items: ia }, .List { items: ib }) => {
+            if ia.len() != ib.len() { return false }
+            for i in 0u64..ia.len() {
+                if !json_value_eq_semantic(ia.get(i), ib.get(i)) { return false }
+            }
+            true
+        },
+        (.Object { keys: ka, values: va }, .Object { keys: kb, values: vb }) => {
+            let na: u64 = std.num.min<u64>(ka.len(), va.len())
+            let nb: u64 = std.num.min<u64>(kb.len(), vb.len())
+            if na != nb { return false }
+            for i in 0u64..na {
+                match json_obj_get_ci(b, ka.get(i)) {
+                    .Some(vb_val) => {
+                        if !json_value_eq_semantic(va.get(i), vb_val) { return false }
+                    },
+                    .None => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn json_empty_object() -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.finish()
+}
+
+/// Returns a copy of JSON object `obj` with key `key` (matched case-insensitively) updated in place
+/// or appended if absent.
+priv fn json_obj_set_ci(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    let replaced: bool = false
+    if obj is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            if str_eq_ascii_ci(keys.get(i), key) {
+                if !replaced {
+                    ob.push(keys.get(i), val)
+                    replaced = true
+                }
+            } else {
+                ob.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    if !replaced {
+        ob.push(key, val)
+    }
+    ob.finish()
+}
+
+/// Returns a copy of JSON object `obj` with all keys matching `key` (case-insensitively) removed.
+priv fn json_obj_remove_ci(obj: std.json.Value, key: str) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    if obj is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0u64..n {
+            if !str_eq_ascii_ci(keys.get(i), key) {
+                ob.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    ob.finish()
+}

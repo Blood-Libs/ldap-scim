@@ -1,5 +1,9 @@
 # `ldap_scim`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ldap-scim@v0.1.0 --name ldap_scim` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` enterprise IAM & directory standards library implementing **IETF RFC 4514 (LDAP Distinguished Names)**, **IETF RFC 4515 (LDAP Search Filters)**, **IETF RFC 2849 (LDIF)**, and **IETF RFC 7644 (SCIM 2.0 Filtering & PatchOp Engine)**.
 
 - **Absolute purity:** `caps: []`, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` + `std.json` + `std.enc` only).
@@ -120,6 +124,27 @@ assert ldap_scim.eval_scim_filter(ldap_scim.parse_scim_filter("emails[type eq \"
 - **Network/Transport Protocol:** By design (`caps: []`), LDAP BER wire-protocol transport (RFC 4511) and HTTP SCIM server/client transport are outside the pure library core.
 - **LDIF External URLs (`:<`):** External file/HTTP URLs in LDIF (`jpegphoto:< file:///...`) are preserved cleanly as `LdifValue.Url(str)` metadata and are never dereferenced (preserving purity and preventing SSRF/local file disclosure).
 - **Locale/Unicode Collation:** Case-insensitive matching in DN canonical equality, LDAP filter evaluation, and SCIM string operators uses deterministic ASCII case-folding; full Unicode case-folding / schema-specific `caseExact` metadata requires an external SCIM schema registry.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `scim_v2` 1.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`4126322700343785106`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 85-ldap-scim Benchmark Workload (RFC 7644 §3.4.2.2 SCIM 2.0 Filter Parse & Canonical AST Traversal)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.464 ms/call | 7.896 ms/call | **Blood 17.02× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1624 KiB | 3396 KiB | -52% |
+| **Native ELF binary** (stripped release) | 178.9 KiB | 1202.1 KiB | -85% |
+| **Release build time** (cold) | 1.2s | 8.3s | 6.9× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.834 ms/call | 11.992 ms/call | **Blood 14.39× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 51.6 KiB / **18.9 KiB** | 732.0 KiB / 246.3 KiB | -92% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 35.9 KiB / **14.8 KiB** | 584.5 KiB / 205.3 KiB | -93% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (0.90s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 17.02× faster natively** (`0.464 ms` vs `7.896 ms`) and **Blood is 14.39× faster in WASM32** (-93% `Oz` gz), with `0 unsafe`, `caps: []`, -85% native ELF, and -52% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 

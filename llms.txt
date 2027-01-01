@@ -25,3 +25,6 @@
 - `ldif.blood` (989 LOC, 5 pub fn, 11 pub types)
 - `scim.blood` (1748 LOC, 11 pub fn, 7 pub types)
 - `util.blood` (294 LOC, 0 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
